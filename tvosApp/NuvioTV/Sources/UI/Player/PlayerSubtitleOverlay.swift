@@ -489,7 +489,8 @@ struct PlayerSubtitleOverlay: View {
                 return PictureFillGeometry.planeRect(
                     presentationSize: video,
                     area: fillArea,
-                    bounds: container
+                    bounds: container,
+                    scaling: AetherPlaybackController.autoCropScaling
                 )
             }
             #endif

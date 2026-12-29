@@ -3513,6 +3513,44 @@ final class PlaybackBackendPolicyTests: XCTestCase {
         XCTAssertEqual(size.height, 576, accuracy: 0.001)
     }
 
+    func testAutoCropKeepsTheWholePictureWhenItsShapeDiffersFromTheScreen() {
+        XCTAssertEqual(AetherPlaybackController.autoCropScaling, .fit)
+
+        let frame = CGSize(width: 1920, height: 1080)
+        // (picture ratio, screen) pairs where .cover would cut picture: a 1.85 film on a 21:9
+        // screen loses its top and bottom, a 2.39 film on a 16:9 screen its sides.
+        let cases: [(ratio: Double, screen: CGSize)] = [
+            (1.85, CGSize(width: 3440, height: 1440)),
+            (2.00, CGSize(width: 3440, height: 1440)),
+            (2.39, CGSize(width: 1920, height: 1080)),
+        ]
+        for (ratio, screen) in cases {
+            let height = (16.0 / 9.0) / ratio
+            let area = CGRect(x: 0, y: (1 - height) / 2, width: 1, height: height)
+            let visible = PictureFillGeometry.visibleArea(
+                presentationSize: frame,
+                area: area,
+                bounds: screen,
+                scaling: AetherPlaybackController.autoCropScaling
+            )
+            XCTAssertTrue(
+                visible.insetBy(dx: -0.0001, dy: -0.0001).contains(area),
+                "\(ratio) on \(screen): \(visible) cuts into \(area)"
+            )
+        }
+
+        // A 2.39 film on a 21:9 screen still fills it, bars gone.
+        let scopeHeight = (16.0 / 9.0) / 2.39
+        let scope = CGRect(x: 0, y: (1 - scopeHeight) / 2, width: 1, height: scopeHeight)
+        let plane = PictureFillGeometry.planeRect(
+            presentationSize: frame,
+            area: scope,
+            bounds: CGSize(width: 3440, height: 1440),
+            scaling: AetherPlaybackController.autoCropScaling
+        )
+        XCTAssertEqual(plane.width, 3440, accuracy: 3440 * 0.01)
+    }
+
     @MainActor
     func testPictureAreaDisplayAspectIsTheFramesShapeNotTheScreens() {
         XCTAssertEqual(

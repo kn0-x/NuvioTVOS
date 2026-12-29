@@ -6957,7 +6957,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             engine.videoGravity = .resizeAspect
             if let area = activePictureArea {
                 let rect = area.isFullFrame ? nil : area.rect
-                engine.setFillPictureArea(rect, animated: true)
+                engine.setFillPictureArea(rect, scaling: Self.autoCropScaling, animated: true)
                 subtitleOverlayState.updateFillPictureArea(rect)
             } else {
                 startPictureAreaScanIfNeeded()
@@ -8334,13 +8334,19 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         }
     }
 
+    /// Auto Crop removes bars painted into the frame and nothing more: it zooms until the picture
+    /// touches the screen on one axis. `.cover` also cut real picture whenever the picture's shape
+    /// differs from the screen's (a 1.85 film on a 21:9 screen, a 2.39 film on a 16:9 one). Cropping
+    /// picture to fill the screen is what Fill is for.
+    nonisolated static let autoCropScaling: PictureScaling = .fit
+
     private func applyScannedPictureArea(_ area: PictureArea, cacheKey: String?) {
         activePictureArea = area
         if let cacheKey {
             pictureAreaCache[cacheKey] = area
         }
         let rect = area.isFullFrame ? nil : area.rect
-        engine.setFillPictureArea(rect, animated: true)
+        engine.setFillPictureArea(rect, scaling: Self.autoCropScaling, animated: true)
         subtitleOverlayState.updateFillPictureArea(rect)
     }
 
