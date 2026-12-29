@@ -5699,6 +5699,23 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         )
     }
 
+    /// The `displayAspect` `PictureAreaScanner` snaps against: the frame's presented shape, pixel
+    /// aspect applied, not the screen's. On a 21:9 screen the view's shape made a 2.39 picture in a
+    /// 16:9 frame measure as 3.21, so it never snapped. 16:9 until the probe knows the size.
+    static func pictureAreaDisplayAspect(
+        codedWidth: Int32,
+        codedHeight: Int32,
+        pixelAspectRatio: Double
+    ) -> Double {
+        let size = displayVideoSize(
+            codedWidth: codedWidth,
+            codedHeight: codedHeight,
+            pixelAspectRatio: pixelAspectRatio
+        )
+        guard size.width > 1, size.height > 1 else { return 16.0 / 9.0 }
+        return Double(size.width / size.height)
+    }
+
     private func mapAudioTracks(_ tracks: [TrackInfo]) {
         // AetherEngine.TrackInfo imported as TrackInfo — Nuvio uses PlaybackTrackInfo.
         let active = engine.activeAudioTrackIndex
@@ -8261,10 +8278,11 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         pictureAreaExtractor = extractor
 
         let duration = engine.duration
-        let bounds = playerView.bounds.size
-        let displayAspect = (bounds.width > 1 && bounds.height > 1)
-            ? Double(bounds.width / bounds.height)
-            : (16.0 / 9.0)
+        let displayAspect = Self.pictureAreaDisplayAspect(
+            codedWidth: engine.sourceVideoWidth,
+            codedHeight: engine.sourceVideoHeight,
+            pixelAspectRatio: engine.sourceVideoPixelAspectRatio
+        )
         let cacheKey = contentCanonicalKey ?? activePlaybackRequest?.videoURL.absoluteString
         let seed = cacheKey.flatMap { pictureAreaCache[$0] }
         let scanner = PictureAreaScanner(

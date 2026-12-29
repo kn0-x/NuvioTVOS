@@ -3552,6 +3552,48 @@ final class PlaybackBackendPolicyTests: XCTestCase {
     }
 
     @MainActor
+    func testPictureAreaDisplayAspectIsTheFramesShapeNotTheScreens() {
+        XCTAssertEqual(
+            AetherPlaybackController.pictureAreaDisplayAspect(
+                codedWidth: 3840, codedHeight: 2160, pixelAspectRatio: 1
+            ),
+            16.0 / 9.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            AetherPlaybackController.pictureAreaDisplayAspect(
+                codedWidth: 720, codedHeight: 576, pixelAspectRatio: 64.0 / 45.0
+            ),
+            16.0 / 9.0,
+            accuracy: 0.0001
+        )
+        // Not probed yet: 16:9.
+        XCTAssertEqual(
+            AetherPlaybackController.pictureAreaDisplayAspect(
+                codedWidth: 0, codedHeight: 0, pixelAspectRatio: 1
+            ),
+            16.0 / 9.0,
+            accuracy: 0.0001
+        )
+    }
+
+    @MainActor
+    func testPictureAreaSnapsA239FilmInA169FrameToItsRatio() {
+        // 2.39 picture painted into a 16:9 frame: 1.778 / 2.39 of the height.
+        let height = (16.0 / 9.0) / 2.39
+        let rect = CGRect(x: 0, y: (1 - height) / 2, width: 1, height: height)
+        let frameAspect = AetherPlaybackController.pictureAreaDisplayAspect(
+            codedWidth: 1920, codedHeight: 1080, pixelAspectRatio: 1
+        )
+        let readings = Array(
+            repeating: PictureAreaReading(rect: rect),
+            count: PictureAreaDetector.minimumUsableFrames
+        )
+        let area = PictureAreaDetector.combine(readings, displayAspect: frameAspect)
+        XCTAssertEqual(area?.snappedRatio ?? 0, 2.39, accuracy: 0.0001)
+    }
+
+    @MainActor
     private func makeASSFrameTestRenderer(
         dialogueFontScale: Double? = nil,
         includesPositionedSign: Bool = false
