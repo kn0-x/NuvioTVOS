@@ -1,0 +1,85 @@
+name: Build IPA
+
+# Builds the unsigned Apple TV IPA with scripts/build-ipa.sh, the script the
+# project documents for its own releases. Run it from the Actions tab, or:
+#   gh workflow run build-ipa.yml -R <you>/NuvioTVOS --ref <branch>
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    # Same runner as tvos-tests.yml. Free for public repositories.
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Free disk space
+        # Standard runners have little room, and unused Xcodes take most of it.
+        run: |
+          df -h / | tail -1
+          keep="$(realpath "$(xcode-select -p)/../..")"
+          echo "Keeping $keep"
+          for app in /Applications/Xcode*.app; do
+            [ "$(realpath "$app")" = "$keep" ] || sudo rm -rf "$app"
+          done
+          sudo rm -rf "${ANDROID_HOME:-/nonexistent}" ~/Library/Android ~/.dotnet
+          df -h / | tail -1
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk appletvos --show-sdk-path
+          # There is nobody to click "Trust" on package macros and plugins here.
+          defaults write com.apple.dt.Xcode IDESkipMacroFingerprintValidation -bool YES
+          defaults write com.apple.dt.Xcode IDESkipPackagePluginFingerprintValidatation -bool YES
+          command -v tuist >/dev/null || brew install tuist
+
+      - name: Build
+        env:
+          NUVIO_IPA_OUTPUT_DIR: ${{ runner.temp }}/ipa
+          NUVIO_DERIVED_DATA_PATH: ${{ runner.temp }}/DerivedData
+        run: |
+          set -o pipefail
+          bash scripts/build-ipa.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Check the IPA
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ipa"
+          app=Payload/NuvioTV.app
+          lipo -info "$app/NuvioTV"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Info.plist"
+          test -d "$app/Frameworks/MPVKitDynamic.framework"
+          mv NuvioTV-unsigned.ipa "NuvioTV-custom-${GITHUB_SHA:0:7}.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NuvioTV-ipa
+          path: ${{ runner.temp }}/ipa/NuvioTV-custom-*.ipa
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show errors
+        if: failure()
+        run: |
+          df -h / | tail -1
+          grep -E "error:" "$RUNNER_TEMP/build.log" | sort -u | head -40 || true
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
