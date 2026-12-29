@@ -20,6 +20,8 @@ These local performance patches must survive a rebase as well, all listed in `Ve
 
 Retain the local spatial-bridge patch that reports persistent APAC encoding failures independently of successful TrueHD decoding, along with its regression tests. The patch is merged with the 7.40 bed-split renderer and its telemetry reporting.
 
+Nuvio also carries an experimental dynamic picture area (`setDynamicPictureArea`, `PictureAreaAnalyser`, `PictureAreaTimeline`; files under `Sources/AetherEngine/Video/DynamicPictureArea/` and `AetherEngine+DynamicPictureArea.swift`, hooks in `HLSSegmentProducer`, `HLSVideoEngine` and the native load and stop paths). It is not upstream yet; keep it when refreshing.
+
 Nuvio also retains its supplemental-codecs guard for non-Dolby-Vision displays, including the upstream Profile 7 to Profile 8.1 conversion. Explicit host DV assertions still enable the guarded route. The tagged API, architecture, and format docs are included for upstream documentation-consistency tests.
 
 ## FFmpegBuild 4.2.2 (namespaced upstream)

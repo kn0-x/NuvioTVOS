@@ -4712,7 +4712,9 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
                     isScanning: pictureAreaTask != nil,
                     isSupported: !isLivePlayback && (!pictureAreaScanAttempted || pictureAreaScanner != nil)
                 )
-                : nil,
+                : currentAspectMode == .dynamicCrop
+                    ? Self.formattedDynamicPictureArea(engine.dynamicPictureAreaReport)
+                    : nil,
             videoStereo: Self.formattedStereoLayout(engine.sourceVideoStereoLayout),
             audio: audioFormatted,
             audioSourceCodec: audioSource.codec,
@@ -5638,6 +5640,10 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             )
         }
         advancePictureAreaIfNeeded(sourceTime: source)
+        if currentAspectMode == .dynamicCrop {
+            // The engine moves the fill area at the cut; subtitles follow at this tick.
+            subtitleOverlayState.updateFillPictureArea(engine.fillPictureArea)
+        }
     }
 
     private func beginAISubtitleStartupHoldIfNeeded(
@@ -6948,6 +6954,8 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         if mode != .autoCrop {
             resetPictureAreaScanner(clearFill: true, animated: true)
         }
+        // The engine follows the bars itself in Dynamic Crop and sets the fill area; off in every other mode.
+        engine.setDynamicPictureArea(mode == .dynamicCrop, scaling: Self.autoCropScaling)
         switch mode {
         case .fit:
             playerView.transform = .identity
@@ -6962,6 +6970,9 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             } else {
                 startPictureAreaScanIfNeeded()
             }
+        case .dynamicCrop:
+            playerView.transform = .identity
+            engine.videoGravity = .resizeAspect
         case .fill:
             playerView.transform = .identity
             engine.videoGravity = .resizeAspectFill
@@ -8355,6 +8366,29 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         if aheadBytes == 0 { return "0 KB ahead" }
         let formatted = ByteCountFormatter.string(fromByteCount: Int64(aheadBytes), countStyle: .file)
         return "\(formatted) ahead"
+    }
+
+    /// The Dynamic Crop stats line: what is shown, how far ahead it is measured, and what the second
+    /// decoder costs, for checking it on a device.
+    nonisolated static func formattedDynamicPictureArea(_ report: DynamicPictureAreaReport) -> String {
+        if let reason = report.unavailableReason { return "Dynamic: unavailable (\(reason))" }
+        let shown: String
+        if let ratio = report.snappedRatio {
+            shown = String(format: "%.2f:1", ratio)
+        } else if report.area != nil {
+            shown = "Cropped"
+        } else {
+            shown = report.leadSeconds > 0 ? "Full frame" : "Measuring…"
+        }
+        var parts = [shown, String(format: "%.0f s ahead", report.leadSeconds)]
+        parts.append("\(report.keyframesDecoded) key, \(report.gopsFullyDecoded) GOPs")
+        if report.gopsFullyDecoded > 0 {
+            parts.append(String(format: "%.0f ms/GOP", report.lastGOPDecodeMilliseconds))
+        }
+        if report.gopsMeasuredAtKeyframesOnly > 0 || report.droppedPackets > 0 {
+            parts.append("\(report.gopsMeasuredAtKeyframesOnly) coarse, \(report.droppedPackets) dropped")
+        }
+        return "Dynamic: " + parts.joined(separator: " · ")
     }
 
     nonisolated static func formattedPictureAreaCrop(

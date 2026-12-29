@@ -450,6 +450,21 @@ public final class HLSVideoEngine: @unchecked Sendable {
         return _videoPacketTap
     }
 
+    /// The dynamic picture area's analyser, wired onto every producer the session builds like the tap above.
+    private let pictureAreaAnalyserLock = NSLock()
+    private var _pictureAreaAnalyser: PictureAreaAnalyser?
+
+    func setPictureAreaAnalyser(_ analyser: PictureAreaAnalyser?) {
+        pictureAreaAnalyserLock.lock()
+        _pictureAreaAnalyser = analyser
+        pictureAreaAnalyserLock.unlock()
+    }
+
+    private func pictureAreaAnalyserSnapshot() -> PictureAreaAnalyser? {
+        pictureAreaAnalyserLock.lock(); defer { pictureAreaAnalyserLock.unlock() }
+        return _pictureAreaAnalyser
+    }
+
     /// `LoadOptions.hdr10PlusHandling == .strip`, handed to every producer the session builds.
     var stripsHDR10Plus = false
 
@@ -5619,6 +5634,9 @@ hasIFrameRendition: Bool = false,
         prod.reportsResidentFrameTimes = adoptedParkedSegments
         prod.videoPacketTapProvider = { [weak self] in
             self?.videoPacketTapSnapshot()
+        }
+        prod.pictureAreaAnalyserProvider = { [weak self] in
+            self?.pictureAreaAnalyserSnapshot()
         }
         prod.stripsHDR10Plus = stripsHDR10Plus
         prod.videoPacketMetadataObserverProvider = { [weak self] in

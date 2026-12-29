@@ -321,6 +321,7 @@ enum PlayerSeekSettings {
 enum PlayerAspectMode: String, CaseIterable, Identifiable {
     case fit
     case autoCrop
+    case dynamicCrop
     case fill
     case zoom
     case stretch
@@ -331,6 +332,7 @@ enum PlayerAspectMode: String, CaseIterable, Identifiable {
         switch self {
         case .fit: return L10n.string("player_aspect_fit", fallback: "Fit")
         case .autoCrop: return L10n.string("player_aspect_auto_crop", fallback: "Auto Crop")
+        case .dynamicCrop: return L10n.string("player_aspect_dynamic_crop", fallback: "Dynamic Crop")
         case .fill: return L10n.string("player_aspect_crop", fallback: "Fill")
         case .zoom: return L10n.string("player_aspect_mode_slight_zoom", fallback: "Zoom")
         case .stretch: return L10n.string("player_aspect_stretch", fallback: "Stretch")
@@ -341,6 +343,7 @@ enum PlayerAspectMode: String, CaseIterable, Identifiable {
         switch self {
         case .fit: return "Letterbox — show entire frame"
         case .autoCrop: return "Automatically zoom past painted black bars"
+        case .dynamicCrop: return "Follow black bars that change during the video"
         case .fill: return "Crop edges to fill the screen"
         case .zoom: return "Zoom to reduce black bars"
         case .stretch: return "Stretch to fill (may distort)"
@@ -368,7 +371,7 @@ enum PlayerAspectMode: String, CaseIterable, Identifiable {
         let videoAspect = video.width / video.height
         let containerAspect = container.width / container.height
         switch self {
-        case .fit, .autoCrop:
+        case .fit, .autoCrop, .dynamicCrop:
             return CGSize(width: 1, height: 1)
         case .fill:
             let factor = max(containerAspect / videoAspect, videoAspect / containerAspect)

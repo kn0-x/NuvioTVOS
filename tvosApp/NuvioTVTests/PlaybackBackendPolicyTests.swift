@@ -3513,6 +3513,33 @@ final class PlaybackBackendPolicyTests: XCTestCase {
         XCTAssertEqual(size.height, 576, accuracy: 0.001)
     }
 
+    func testDynamicCropStatsLineSaysWhatIsShownAndWhatItCosts() {
+        var report = DynamicPictureAreaReport()
+        report.isEnabled = true
+        report.unavailableReason = "live stream"
+        XCTAssertEqual(
+            AetherPlaybackController.formattedDynamicPictureArea(report),
+            "Dynamic: unavailable (live stream)"
+        )
+
+        report.unavailableReason = nil
+        XCTAssertEqual(
+            AetherPlaybackController.formattedDynamicPictureArea(report),
+            "Dynamic: Measuring… · 0 s ahead · 0 key, 0 GOPs"
+        )
+
+        report.area = CGRect(x: 0, y: 0.128, width: 1, height: 0.744)
+        report.snappedRatio = 2.39
+        report.leadSeconds = 84.4
+        report.keyframesDecoded = 40
+        report.gopsFullyDecoded = 2
+        report.lastGOPDecodeMilliseconds = 312
+        XCTAssertEqual(
+            AetherPlaybackController.formattedDynamicPictureArea(report),
+            "Dynamic: 2.39:1 · 84 s ahead · 40 key, 2 GOPs · 312 ms/GOP"
+        )
+    }
+
     func testAutoCropKeepsTheWholePictureWhenItsShapeDiffersFromTheScreen() {
         XCTAssertEqual(AetherPlaybackController.autoCropScaling, .fit)
 

@@ -12,6 +12,13 @@ the public-API contract.
 
 ### Nuvio Host Patches
 
+- **The fill area can follow bars that change during a film (dynamic picture area, Nuvio host patch,
+  experimental).** `setDynamicPictureArea(true)` measures the frames the segment producer writes, ahead
+  of playback, on a second hardware decoder, and sets `fillPictureArea` itself at the frame where the
+  bars change (hard cuts). It widens at once and narrows only after 0.5 s of agreeing frames, so it
+  leaves a sliver of bar rather than cutting picture. Native route, VOD, not Dolby Vision Profile 5.
+  `dynamicPictureAreaReport` says what it shows and what the second decoder costs.
+
 - **A jump lands where it was asked to after a segment opened below its boundary (Nuvio host patch).**
   Such a segment (AE#418) makes AVPlayer show its whole run late, and a seek was aimed through that
   delay. AVPlayer takes the delay along only once it holds a second segment of the run, so a jump soon

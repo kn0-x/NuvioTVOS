@@ -358,6 +358,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// The source video stream's parameters, for `VideoPacketTap.begin`. The demuxer owns them and outlives the producer.
     private let videoCodecparForTap: UnsafePointer<AVCodecParameters>
     private var startedVideoPacketTap = false
+    private var startedPictureAreaAnalyser = false
     /// AE#886: `videoConfig.frameGrid` on VOD, nil on live. Pump-thread counters for the finish line.
     private let frameGrid: CFRFrameGrid?
     /// Sodalite#236: puts 2:3 film onto `frameGrid`; nil unless the grid is 24p. Pump thread only.
@@ -1638,6 +1639,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// The in-process tap of `LoadOptions.dualLayerRoute == .avPlayerOutput`: sees each Profile 7 packet
     /// before the 8.1 conversion and again once it is written. Nil on every other session.
     var videoPacketTapProvider: (@Sendable () -> VideoPacketTap?)?
+    /// The dynamic picture area's analyser (`AetherEngine.setDynamicPictureArea`): gets a copy of every
+    /// video packet once it is written, with its item time. Resolved per packet, so turning it on
+    /// mid-session reaches the running producer. nil leaves the copy out entirely.
+    var pictureAreaAnalyserProvider: (@Sendable () -> PictureAreaAnalyser?)?
     /// `LoadOptions.hdr10PlusHandling == .strip`: drop HDR10+ from every video packet before it is muxed.
     var stripsHDR10Plus = false
     /// Resolves the host's per-packet metadata observer at emission, like the frame time observer. nil leaves the
@@ -6509,6 +6514,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
         let frameSegmentIndex = currentMuxerSegmentIndex
         let tapSourceKey = packet.pointee.pts
         let tapForWrite = convertP7Active ? videoPacketTapProvider?() : nil
+        // Copied before the write blanks the packet; handed over below with the time the stream shows it.
+        let pictureAreaAnalyser = pictureAreaAnalyserProvider?()
+        if let pictureAreaAnalyser, !startedPictureAreaAnalyser {
+            startedPictureAreaAnalyser = true
+            pictureAreaAnalyser.begin(codecpar: videoCodecparForTap, timeBase: sourceVideoTimeBase, epoch: epoch)
+        }
+        let pictureAreaCopy = pictureAreaAnalyser?.copy(UnsafePointer(packet))
 
         // AE#886 / Sodalite#236: place both the look-behind packet and its successor on the muxer's
         // output time base BEFORE resolving duration, then telescope duration to `next.dts - prev.dts`
@@ -6622,6 +6634,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
            let item = Self.cmTime(ticks: written.pts, timeBase: muxer.muxerVideoTimeBase) {
             let decode = Self.cmTime(ticks: written.dts, timeBase: muxer.muxerVideoTimeBase) ?? item
             tapForWrite.commit(sourceKey: tapSourceKey, item: item, decode: decode, epoch: epoch, isKeyframe: frameIsKeyframe)
+        }
+
+        if let pictureAreaAnalyser, let pictureAreaCopy {
+            if write.rc >= 0, let item = Self.cmTime(ticks: written.pts, timeBase: muxer.muxerVideoTimeBase) {
+                pictureAreaAnalyser.receive(pictureAreaCopy, item: item, sourceTimeBase: sourceVideoTimeBase,
+                                            epoch: epoch, isKeyframe: frameIsKeyframe)
+            } else {
+                pictureAreaAnalyser.discard(pictureAreaCopy)
+            }
         }
 
         if frameObserver != nil || keepsSegmentFrameTimes,

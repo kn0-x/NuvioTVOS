@@ -1313,6 +1313,7 @@ extension AetherEngine {
         session.stripsHDR10Plus = loadedOptions.hdr10PlusHandling == .strip
         session.setVideoPacketMetadataObserver(videoPacketMetadataObserver)
         prepareDualLayerOutputRoute(session: session)
+        prepareDynamicPictureArea(session: session)
         // A load that fails or is superseded before the session is handed over stops only its own route: a
         // newer load may already have prepared the next one.
         let preparedOutputRoute = { [weak route = dualLayerOutputRouteObject] in route }
@@ -1874,6 +1875,7 @@ extension AetherEngine {
         replayVideoNowPlayingInfo(to: host)
         self.nativeHost = host
         startDualLayerOutputRoute(player: host.avPlayer)
+        startDynamicPictureArea(player: host.avPlayer)
         // AE#446 round 5: an item's axis is stated by the playlist it loads, so the statement has to be
         // keyed to the item that loaded it. Installed on the one funnel every attach passes through, so
         // the session's FIRST item is covered as well as every swap: both used to reconstruct the axis

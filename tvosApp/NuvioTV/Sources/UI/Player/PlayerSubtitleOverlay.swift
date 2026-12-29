@@ -483,7 +483,7 @@ struct PlayerSubtitleOverlay: View {
                 let w = container.height * videoAspect
                 return CGRect(x: (container.width - w) / 2, y: 0, width: w, height: container.height)
             }
-        case .autoCrop:
+        case .autoCrop, .dynamicCrop:
             #if canImport(AetherEngine)
             if let fillArea = playback.fillPictureArea {
                 return PictureFillGeometry.planeRect(
@@ -642,7 +642,7 @@ struct MPVSubtitleOverlay: View {
         switch mode {
         case .stretch:
             return CGRect(origin: .zero, size: container)
-        case .fit, .autoCrop:
+        case .fit, .autoCrop, .dynamicCrop:
             if videoAspect > containerAspect {
                 let h = container.width / videoAspect
                 return CGRect(x: 0, y: (container.height - h) / 2, width: container.width, height: h)

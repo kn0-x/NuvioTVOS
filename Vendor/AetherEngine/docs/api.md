@@ -2911,6 +2911,25 @@ if let wider = await scanner.advance(playhead: now) { engine.setFillPictureArea(
 
 `PictureAreaDetector` exposes the per-frame reading (`reading(of:)`), the per-frame evidence (`evidence(of:maxWidth:)`, a `PictureAreaEvidence`: `.defines`, `.lit` or `.black`) and the union (`combine(_:lit:displayAspect:)`) on their own, with its thresholds as static constants.
 
+### Following bars that change (dynamic picture area)
+
+Experimental, a Nuvio host patch. `setDynamicPictureArea(_:scaling:)` turns it on for this and later
+loads; the engine then sets `fillPictureArea` itself, shot by shot.
+
+| Symbol | Notes |
+| --- | --- |
+| `setDynamicPictureArea(_:scaling:)` | On or off. `scaling` defaults to `.fit`, which never cuts picture. Off clears the fill area. |
+| `isDynamicPictureAreaEnabled` | Whether it is on. |
+| `dynamicPictureAreaReport` | A `DynamicPictureAreaReport`: the area shown, its `snappedRatio`, `leadSeconds` (how far past the playhead frames are measured), the decode counts and `unavailableReason`. |
+
+How it works:
+
+- **Measures ahead.** The segment producer hands a copy of each video packet it writes to `PictureAreaAnalyser`. Each keyframe is decoded on a second `HardwareVideoDecoder` and measured with `PictureAreaDetector`'s rule, read straight from the luma plane. When a GOP's two keyframes disagree, the whole GOP is decoded to find the frame where the bars change.
+- **Plans.** `PictureAreaTimeline` widens at the first frame with picture outside the crop, and narrows only after 0.5 s of agreeing frames that snap to a cinema ratio (3 s otherwise), applied from the first of them. Dark frames neither widen nor confirm.
+- **Applies.** A display link reads the player's item time and shows the widest area from one frame behind to three ahead.
+- **Where nothing is known, nothing is cropped**: just after a seek, and for up to about 100 s after turning it on mid-film.
+- **Not covered:** the software path, live, remote HLS, Dolby Vision Profile 5, gradual ramps, and a change that starts and ends inside one GOP.
+
 ### Live telemetry
 
 `diagnostics.liveTelemetry` lives on a separate `ObservableObject`, so its ticks cannot re-render a host observing the engine.
