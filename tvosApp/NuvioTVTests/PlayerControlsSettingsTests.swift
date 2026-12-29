@@ -3269,7 +3269,8 @@ extension PlayerControlsSettingsTests {
     }
 
     func testPlayerAspectModePropertiesAndScaling() {
-        XCTAssertEqual(PlayerAspectMode.allCases, [.fit, .autoCrop, .fill, .zoom, .stretch])
+        XCTAssertEqual(PlayerAspectMode.allCases, [.fit, .autoCrop, .dynamicCrop, .fill, .zoom, .stretch])
+        XCTAssertEqual(PlayerAspectMode.dynamicCrop.scale(video: CGSize(width: 1920, height: 1080), container: CGSize(width: 3440, height: 1440)), CGSize(width: 1, height: 1))
 
         let container = CGSize(width: 1920, height: 1080)
         let wideVideo = CGSize(width: 2350, height: 1000) // 2.35:1

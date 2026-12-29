@@ -54,7 +54,13 @@ public enum PictureAreaDetector {
     /// width the frame is measured at; one analysis row is the measurement's precision.
     public static func evidence(of image: CGImage, maxWidth: Int = analysisWidth) -> PictureAreaEvidence? {
         guard let luma = GrayFrame(image: image, maxWidth: maxWidth) else { return nil }
+        return evidence(of: luma)
+    }
+
+    /// The same rule on a grey copy made any other way (a decoded luma plane for the dynamic picture area).
+    static func evidence(of luma: GrayFrame) -> PictureAreaEvidence? {
         let w = luma.width, h = luma.height
+        guard w > 0, h > 0 else { return nil }
         let limit = UInt8(min(255, (darkThreshold * 255).rounded()))
         let rowNeed = Int(Double(w) * pictureShare)
 
@@ -137,11 +143,20 @@ public enum PictureAreaDetector {
     }
 }
 
-/// An 8-bit grey copy of a frame, drawn once so rows and columns can be scanned cheaply.
-private struct GrayFrame {
+/// An 8-bit grey copy of a frame, drawn once so rows and columns can be scanned cheaply. Full range:
+/// 0 is black, 255 white.
+struct GrayFrame {
     let width: Int
     let height: Int
     private let pixels: [UInt8]
+
+    /// `pixels` row after row, `width * height` of them.
+    init?(width: Int, height: Int, pixels: [UInt8]) {
+        guard width > 0, height > 0, pixels.count == width * height else { return nil }
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+    }
 
     init?(image: CGImage, maxWidth: Int) {
         guard image.width > 0, image.height > 0 else { return nil }

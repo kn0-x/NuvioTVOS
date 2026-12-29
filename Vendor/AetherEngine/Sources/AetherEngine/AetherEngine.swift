@@ -2578,6 +2578,8 @@ public final class AetherEngine: ObservableObject {
     /// How `fillPictureArea` meets the view: `cover` crops to fill it, `fit` keeps all of the area
     /// and leaves bars on one axis (Sodalite#271).
     public private(set) var fillPictureScaling: PictureScaling = .cover
+    /// `setDynamicPictureArea`: see `AetherEngine+DynamicPictureArea`.
+    lazy var dynamicPictureArea = DynamicPictureAreaController()
 
     /// `scaling` left out means `.cover`. With no area there is no zoom, so the scaling reads `.cover`.
     public func setFillPictureArea(_ area: CGRect?, scaling: PictureScaling = .cover, animated: Bool = false) {
@@ -11671,6 +11673,7 @@ resumeOverride: selection.resumePosition,
             }
         }
         stopDualLayerOutputRoute()
+        stopDynamicPictureArea()
         // AE#1095: only the host's stop parks, and not a session that ended in an error: a reopen
         // after a failure must not be handed the segments it may have failed on.
         if case .error = state {
