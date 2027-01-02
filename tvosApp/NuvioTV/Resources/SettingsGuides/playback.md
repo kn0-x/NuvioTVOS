@@ -8,6 +8,7 @@ Where: Settings › Playback. The player, what happens around playback (next epi
 
 - [Player Engine](setting:tvos_settings_player_engine) (default Auto; choices Auto, AetherEngine, MPVKit): Auto plays with AetherEngine and falls back to MPVKit once if a file won't play. Force one when a file plays badly in the other. Audio and video processing works only with AetherEngine.
 - [External Player](setting:tvos_settings_external_player) (default Nuvio (Built-in); choices Infuse, Native Player, nPlayer, Outplayer, SenPlayer, VidHub, VLC): hands streams to another installed player app. Native Player needs version 1.1.3 or later.
+- [Use External Player For](setting:tvos_settings_external_player_scope) (default All Content; choices All Content, Movies Only, Series Only): which titles go to the External Player. Everything else, Live TV included, plays in Nuvio's built-in player. **Play with** on a single stream still opens the player you pick.
 - [Forward Subtitles Externally](setting:tvos_settings_forward_subtitles_externally) (on): sends your preferred add-on subtitles to Infuse or VLC with the stream.
 - [Frame Rate Matching](setting:tvos_settings_frame_rate_matching) (default Always; choices Off, On start/stop, Always): switches the TV's refresh rate to the video's. Apple TV's own Settings › Video and Audio › Match Content › Match Frame Rate must be on too.
 - [Buffer Profile](setting:tvos_settings_buffer_profile) (default Auto; choices Auto, Conservative, Medium, Large, Max, Ultra): how much of the stream is kept ahead. AetherEngine stores stream segments on disk, MPVKit caches packets on disk. Larger helps unstable connections and big files.
@@ -34,12 +35,15 @@ Where: Settings › Playback. The player, what happens around playback (next epi
 
 - [Opening & Ending on the Timeline](setting:tvos_settings_timeline_segments) (off): colors the opening and ending on the timeline. [Opening Color](setting:tvos_settings_timeline_opening_color) and [Ending Color](setting:tvos_settings_timeline_ending_color): their colors (also their badges in Chapters).
 - Automatic skipping (all off): [Intro / Opening](setting:auto_skip_intro), [Recap](setting:auto_skip_recap), [Outro / Ending](setting:auto_skip_outro), [End Credits](setting:auto_skip_movie_credits) (keeps post-credits scenes). They skip only where Nuvio knows the segment; without that data nothing is skipped.
-- [Recognize Openings and Endings by Sound](setting:tvos_settings_opening_by_sound) (on): finds the opening and the ending by their music when nobody has marked them. See the guide Openings and Endings by Sound.
-- [Look Through the Whole File](setting:tvos_settings_opening_ahead) (off): finds them sooner, by reading a few seconds of sound here and there in the file over a second connection.
-- [Share Found Openings and Endings](setting:tvos_settings_share_openings): sends what your Apple TV found to a public database on GitHub, so others can skip right away. Nuvio asks before it sends anything. Please leave it on: with a GitHub account, or without one.
+- [Themeprint](setting:tvos_settings_themeprint): one window for everything Nuvio finds by itself, with the reasons and the switches. See the guide Themeprint: Openings, Endings and Credits.
+  - [Openings and Endings by Sound](setting:tvos_settings_opening_by_sound) (on): finds the opening and the ending by their music when nobody has marked them.
+  - [Look Through the Whole File](setting:tvos_settings_opening_ahead) (off): finds them sooner, by reading a few seconds of sound here and there in the file over a second connection.
+  - [Credits and Scenes Between Them by Picture](setting:tvos_settings_credits_by_picture) (on): finds a movie's closing credits by looking at its end, and the scenes between and after them. It works the Apple TV harder for a few minutes and never starts when memory is short.
+  - [Look Right After the Start](setting:tvos_settings_credits_ahead) (off): finds them half a minute after the start. Off, Nuvio looks only when about 25 minutes of the movie are left.
+  - Sharing sends what your Apple TV found to a public database on GitHub, so others can skip right away. Nothing is sent before Nuvio has shown you this window once; from then on it's on, without an account, unless you choose Don't Share. Please leave it on.
 
-### How Nuvio Knows the Opening
-The Skip button, automatic skipping, the colors on the timeline and "skip intro" by voice all use the same times: Plex's markers, the file's chapters, IntroDB, and the sound of the song itself. Which one goes first, how the sound is recognized and how to share what your Apple TV found are in the guide Openings and Endings by Sound.
+### How Nuvio Knows the Opening and the Credits
+The Skip button, automatic skipping, the colors on the timeline and "skip intro" or "skip credits" by voice all use the same times: Plex's markers, the file's chapters, IntroDB, the sound of the song itself, and pictures of a movie's end. Which one goes first, how the sound is recognized and how to share what your Apple TV found are in the guide Themeprint: Openings, Endings and Credits.
 
 ## Trailers & Previews
 

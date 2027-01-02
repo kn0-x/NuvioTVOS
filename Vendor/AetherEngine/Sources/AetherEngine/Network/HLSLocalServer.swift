@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 #endif
 
@@ -83,6 +83,9 @@ protocol HLSSegmentProvider: AnyObject {
     /// injected SUBTITLES renditions: its variants live at the origin, so there is nothing here to
     /// describe them with. Nil on every producer-backed provider, which builds its master as before.
     var staticMasterPlaylistBody: String? { get }
+
+    /// A client asked for the master; `userAgent` is its own. Only the remote-HLS stand-in listens (AE#1463).
+    func masterRequested(userAgent: String?)
 
     /// AE#1122: the origin variant playlist the remote-HLS proxy already fetched, served VERBATIM at
     /// `/origin_variant.m3u8`. Its URIs are absolute, so the media still comes from the origin. May block
@@ -224,6 +227,7 @@ extension HLSSegmentProvider {
     func didServeMediaSegment(index: Int, delivered: Bool) {}
     func didDeliverProgressiveChunk(index: Int) {}
     var staticMasterPlaylistBody: String? { nil }
+    func masterRequested(userAgent: String?) {}
     func servedVariantPlaylist(userAgent: String?) -> String? { nil }
     var firstVisibleSegmentIndex: Int { 0 }
     func segmentIsDiscontinuous(at index: Int) -> Bool { false }
@@ -315,6 +319,12 @@ final class HLSLocalServer: @unchecked Sendable {
     private weak var provider: HLSSegmentProvider?
 
     // MARK: - Public state
+
+    /// A session of a `SecondScreenCopy`: no player of its own, so what the second screen asks for is where the producer goes.
+    var secondScreenDrives = false
+
+    /// A second screen that drives begins anew, for example after it waited too long.
+    var onSecondScreenJoins: (@Sendable () -> Void)?
 
     /// Per-session capability token, first component of every path this server answers.
     /// The listener binds 0.0.0.0 so an AirPlay receiver can reach it over the LAN (#86), which
@@ -511,8 +521,8 @@ final class HLSLocalServer: @unchecked Sendable {
     /// Bumped by every start and stop, so an accept loop from an earlier start exits even when a
     /// later start has cleared `shouldStop` again.
     private var listenGeneration: UInt64 = 0
-    /// AE#1217: the accept loop of the current generation lost its listener without a stop. iOS
-    /// reclaims the sockets of an app it suspends, and the loop then exits on EBADF while `port` and
+    /// AE#1217: the accept loop of the current generation lost its listener without a stop. iOS and
+    /// tvOS reclaim the sockets of an app they suspend, and the loop then exits on EBADF while `port` and
     /// every URL still describe a live server. `ensureListening()` binds the same port again.
     private var listenerLost = false
     /// Every running server checks its own listener when the app comes back, the remote-HLS stand-in
@@ -784,7 +794,7 @@ final class HLSLocalServer: @unchecked Sendable {
 
     func start() throws {
         try bindAndListen(port: 0, rebindGeneration: nil)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let observer = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -898,18 +908,32 @@ final class HLSLocalServer: @unchecked Sendable {
         accepter.start()
     }
 
-    /// AE#1217: true when the server listens, after binding its port again if iOS reclaimed the
-    /// listener while the app was suspended. False when it was stopped, never started, or the old port
+    /// AE#1217: true when the server listens, after binding its port again if iOS or tvOS reclaimed
+    /// the listener while the app was suspended. False when it was stopped, never started, or the old port
     /// could not be bound again; the caller then needs a new session. Cheap when nothing was lost.
     @discardableResult
     func ensureListening() -> Bool {
         stateLock.lock()
         if shouldStop || port == 0 { stateLock.unlock(); return false }
+        let probedPort = port
+        let probedGeneration = listenGeneration
         // Probed under the lock: the accept loop marks the loss under it before it closes the fd, so the
         // number cannot belong to another socket while it is read here.
-        let lost = listenerLost || !Self.stillBound(listenFd, port: port)
+        var lost = listenerLost || !Self.stillBound(listenFd, port: port)
+        if !lost {
+            // The connect names no fd of ours, so it needs no lock.
+            stateLock.unlock()
+            let refused = Self.refusesConnections(port: probedPort)
+            stateLock.lock()
+            if shouldStop || port == 0 { stateLock.unlock(); return false }
+            // Another caller may have bound the port again meanwhile; the answer was about the old one.
+            lost = listenerLost || (refused && listenGeneration == probedGeneration)
+        }
         let oldPort = port
         if lost {
+            // The dead socket lets go of the port here, the number stays the accept loop's to close. Only
+            // while it still names our port: a reclaimed number may already be someone else's file.
+            if !listenerLost, Self.stillBound(listenFd, port: port) { Self.detachSocket(listenFd) }
             listenerLost = true
             // The old loop leaves at its next generation check and closes its own fd.
             listenGeneration &+= 1
@@ -935,9 +959,10 @@ final class HLSLocalServer: @unchecked Sendable {
         }
     }
 
-    /// Whether `fd` is still the socket bound to `port`. A reclaimed socket fails every socket call with
-    /// EBADF (TN2277). `SO_ACCEPTCONN` would be the direct question, but Darwin answers it with
-    /// ENOPROTOOPT for every socket, live ones included.
+    /// Whether `fd` is still the socket bound to `port`. Not enough to call it alive: a listener the
+    /// kernel shut down for a suspended app keeps its descriptor and still names its port (AE#1373), so
+    /// `refusesConnections` asks too. `SO_ACCEPTCONN` would be the direct question, but Darwin answers
+    /// it with ENOPROTOOPT for every socket, live ones included.
     static func stillBound(_ fd: Int32, port: UInt16) -> Bool {
         guard fd >= 0 else { return false }
         var address = sockaddr_in()
@@ -949,7 +974,51 @@ final class HLSLocalServer: @unchecked Sendable {
             && UInt16(bigEndian: address.sin_port) == port
     }
 
-    private func currentPort() -> UInt16 {
+    /// AE#1373: whether nothing listens on `port` any more, asked with a connect over loopback. Only a
+    /// refusal counts. A full backlog or a process out of descriptors says nothing about the listener.
+    static func refusesConnections(port: UInt16) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let result = withUnsafePointer(to: &address) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        let err = errno
+        if result == 0 { return false }
+        if err != EINPROGRESS { return err == ECONNREFUSED }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&pfd, 1, connectProbeMilliseconds) > 0 else { return false }
+        var failure: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length) == 0 && failure == ECONNREFUSED
+    }
+
+    /// The probe can run on the main thread. Loopback answers within the connect call or right after it.
+    private static let connectProbeMilliseconds: Int32 = 100
+
+    /// Closes the socket behind `fd` and keeps the number allocated, so its owner can still close it.
+    private static func detachSocket(_ fd: Int32) {
+        let null = open("/dev/null", O_RDONLY)
+        guard null >= 0 else { return }
+        _ = dup2(null, fd)
+        close(null)
+    }
+
+    var isServing: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return !shouldStop
+    }
+
+    func currentPort() -> UInt16 {
         stateLock.lock(); defer { stateLock.unlock() }
         return port
     }
@@ -986,8 +1055,34 @@ final class HLSLocalServer: @unchecked Sendable {
         // The number stays allocated but no longer names the listening socket, which closes and frees
         // the port: what a reclaimed listener looks like from here.
         guard fd >= 0 else { return }
-        let null = open("/dev/null", O_RDONLY)
-        if null >= 0 { _ = dup2(null, fd); close(null) }
+        Self.detachSocket(fd)
+    }
+
+    /// TEST-ONLY: leave the server as a suspension leaves it on a device (AE#1373): the descriptor still
+    /// names its port, nothing listens there, and no accept loop reports a loss. A UDP socket on
+    /// the same number stands in for the one the kernel shut down: TCP connects are refused, where a
+    /// bound TCP socket that never listens would swallow them.
+    func defunctListenerForTesting() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard listenFd >= 0 else { return false }
+        listenGeneration &+= 1   // the accept loop leaves without a word
+        Self.detachSocket(listenFd)
+        listenFd = -1
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return false }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        let bound = withUnsafePointer(to: &address) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { close(fd); return false }
+        listenFd = fd
+        return true
     }
     #endif
 
@@ -1058,7 +1153,8 @@ final class HLSLocalServer: @unchecked Sendable {
             }
             if clientFd < 0 {
                 let err = errno
-                if err == EBADF || err == EINVAL {
+                // ENOTSOCK: `ensureListening()` detached the dead socket from this number.
+                if err == EBADF || err == EINVAL || err == ENOTSOCK {
                     noteListenerLost(generation: generation, errno: err)
                     return
                 }
@@ -1378,7 +1474,7 @@ final class HLSLocalServer: @unchecked Sendable {
         // Reject anything that does not carry this session's token before it reaches the router.
         // The listener is reachable from the whole LAN, so an unprefixed request is a scan or a
         // stale URL, never AVPlayer following a playlist we handed out.
-        guard let routePath = Self.pathAfterToken(pathToken, in: path) else {
+        guard let routePath = Self.pathAfterToken(pathToken, in: path).map(secondScreenRoute) else {
             // One line for the rejection and the 404 together: the path is the stranger's text.
             emitRequestProblem(
                 "[HLSLocalServer] rejected request without a valid session token, -> 404: "
@@ -1400,22 +1496,27 @@ final class HLSLocalServer: @unchecked Sendable {
         // AE#446: the fd is what says whether a blocking-reload hold is parking the connection the
         // next segment request needs. Same fd on both, and the segment could not be read until the
         // hold returned; different fds, and the client chose not to fetch.
-        EngineLog.emit("[HLSLocalServer] \(loggedRequest) fd=\(fd)", category: .hlsServer)
+        // AE#1356: a request from an AirPlay receiver names it, or its playlist fetches read like the sender's.
+        let peer = Self.peerAddress(of: fd)
+        let isReceiver = peer.map { Self.isReceiverPeer($0, ownAddresses: Self.ownIPAddresses()) } ?? false
+        EngineLog.emit("[HLSLocalServer] \(loggedRequest) fd=\(fd)"
+                       + (isReceiver ? " receiver=\(peer ?? "?")" : ""), category: .hlsServer)
         // #227 diag: name each distinct client once, so an AirPlay session shows whether the receiver fetches
         // for itself (its own LAN address appears) or the sender pulls everything (only 127.0.0.1 / own IP).
-        let peer = Self.peerAddress(of: fd)
+        var isNewReceiver = false
         if let peer {
             stateLock.lock()
             let isNewPeer = loggedPeers.insert(peer).inserted
             stateLock.unlock()
+            isNewReceiver = isNewPeer && isReceiver
             if isNewPeer {
                 EngineLog.emit("[HLSLocalServer] #227 client \(peer) first request: \(loggedRequest)", category: .hlsServer)
             }
         }
-        // Dump request headers once per session; AVPlayer capability headers (Accept, Range, X-Playback-Session-Id) can influence silent variant rejection.
+        // Dump request headers once per session, and once per receiver (AE#1356); AVPlayer capability headers (Accept, Range, X-Playback-Session-Id) can influence silent variant rejection.
         stateLock.lock()
-        let dumpHeaders = !loggedRequestHeaders
-        if dumpHeaders { loggedRequestHeaders = true }
+        let dumpHeaders = !loggedRequestHeaders || isNewReceiver
+        loggedRequestHeaders = true
         stateLock.unlock()
         if dumpHeaders {
             let allLines = text.components(separatedBy: "\r\n")
@@ -1424,6 +1525,12 @@ final class HLSLocalServer: @unchecked Sendable {
             // Range / capability header that explains the 404. Revert with the
             // arrival-line promotion above once #50 is root-caused.
             EngineLog.emit("[HLSLocalServer] first request headers fd=\(fd): \(headers)", category: .hlsServer)  // #50 diag: .info, revert post-root-cause
+        }
+
+        if routePath.hasPrefix(Self.secondScreenPrefix) {
+            return serveSecondScreen(routePath, query: query, fd: fd, provider: provider as? VideoSegmentProvider) {
+                send200File(fd: fd, path: routePath, fileURL: $0, contentType: "video/mp4", buffers: buffers).writeSucceeded
+            }
         }
 
         if normalizedPath == HLSOriginRelay.route {
@@ -1472,6 +1579,8 @@ final class HLSLocalServer: @unchecked Sendable {
         switch normalizedPath {
         case "/master.m3u8":
             if provider?.masterCodecs != nil || provider?.staticMasterPlaylistBody != nil {
+                provider?.masterRequested(userAgent: Self.requestHeader(
+                    named: "user-agent", in: Array(text.components(separatedBy: "\r\n").dropFirst())))
                 let body = buildMasterPlaylist()
                 stateLock.lock()
                 let firstTime = !loggedMasterPlaylist
@@ -1933,7 +2042,7 @@ final class HLSLocalServer: @unchecked Sendable {
 
     /// Body for an early-header serve: the whole segment as one chunk. Uses writev() so mmap-backed
     /// segment Data is never copied into a Swift heap buffer and framing goes out in a single syscall.
-    private func sendChunkedBody(fd: Int32, path: String, data: Data) -> Bool {
+    func sendChunkedBody(fd: Int32, path: String, data: Data) -> Bool {
         EngineLog.emit(
             "[HLSLocalServer] -> 200 \(path) bytes=\(data.count) type=video/mp4 [chunked, early header]",
             category: .hlsServer, level: .verbose)
@@ -1984,7 +2093,7 @@ final class HLSLocalServer: @unchecked Sendable {
         return Data(header.utf8)
     }
 
-    private func send200(fd: Int32, path: String, data: Data, contentType: String) -> Bool {
+    func send200(fd: Int32, path: String, data: Data, contentType: String) -> Bool {
         let headerData = Self.responseHeader(status: "200 OK", contentLength: data.count, contentType: contentType)
 
         EngineLog.emit("[HLSLocalServer] -> 200 \(path) bytes=\(data.count) type=\(contentType)",
@@ -2199,7 +2308,7 @@ final class HLSLocalServer: @unchecked Sendable {
         }
     }
 
-    private func send404(fd: Int32, path: String, reason: String, logged: Bool = true) -> Bool {
+    func send404(fd: Int32, path: String, reason: String, logged: Bool = true) -> Bool {
         let response = Self.responseHeader(status: "404 Not Found", contentLength: 0, contentType: nil)
         if logged {
             EngineLog.emit("[HLSLocalServer] -> 404 \(path) reason=\(reason)",
@@ -2288,7 +2397,7 @@ final class HLSLocalServer: @unchecked Sendable {
     }
 
     /// Blocking send loop. Uses withUnsafeBytes so mmap-backed Data stays mmap-backed (kernel page-faults in only the bytes copied to the socket send buffer, no heap accumulation).
-    private func writeAll(fd: Int32, data: Data, path: String) -> Bool {
+    func writeAll(fd: Int32, data: Data, path: String) -> Bool {
         var written = 0
         let total = data.count
         if total == 0 { return true }

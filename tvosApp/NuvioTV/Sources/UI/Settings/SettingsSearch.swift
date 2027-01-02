@@ -6,6 +6,7 @@ import SwiftUI
 /// open. The presenting view carries `.settingsSearchPage(_:isPresented:)` for it.
 enum SettingsSearchPage: String, CaseIterable, Codable, Sendable {
     case customPosters
+    case cardDepth
     case streamList
     case streamBadges
     case trakt
@@ -23,6 +24,7 @@ enum SettingsSearchPage: String, CaseIterable, Codable, Sendable {
     case subtitlePresets
     case sideloadUpdates
     case usenetSettings
+    case themeprint
 }
 
 /// One setting (or group of settings) a search finds, as `scripts/generate_settings_search_index.py`
@@ -368,6 +370,9 @@ final class SettingsSearchNavigator: ObservableObject {
     @Published private(set) var settingToReturnTo: SettingsSearchEntry?
     /// Counts the returns: a row still asking for the focus for an earlier one leaves the new one alone.
     private(set) var returnCount = 0
+    /// The new page is under tvOS's sidebar: as it closes, the category list takes the focus once, just
+    /// after the row got it.
+    var listWillTakeFocus = false
     /// Counts up when Back closed the pages the jump opened: Settings shows the results.
     @Published private(set) var resultsRequest = 0
 
@@ -674,8 +679,8 @@ extension View {
     }
 
     /// A row of several buttons (colors, icons): `takeFocus` focuses the one to land on.
-    func settingsSearchAnchor(title: String, takeFocus: @escaping () -> Void) -> some View {
-        modifier(SettingsSearchAnchor(title: title, takeFocus: takeFocus))
+    func settingsSearchAnchor(title: String, takeFocus: @escaping () -> Void, hasFocus: @escaping () -> Bool = { true }) -> some View {
+        modifier(SettingsSearchAnchor(title: title, takeFocus: takeFocus, hasFocus: hasFocus))
     }
 
     /// Opens `page` (sets `isPresented`) when a search goes to a setting on it. A page that
@@ -688,7 +693,7 @@ extension View {
 private struct SettingsSearchAnchor: ViewModifier {
     let title: String
     let takeFocus: () -> Void
-    var hasFocus: () -> Bool = { true }
+    let hasFocus: () -> Bool
 
     @Environment(\.settingsSearchGroup) private var group
     @Environment(\.isSettingsSearchTarget) private var isTarget
@@ -720,17 +725,18 @@ private struct SettingsSearchAnchor: ViewModifier {
     private func check() {
         guard isTarget, navigator.isWaitingForRow, navigator.rowShown(title: title, group: group) else { return }
         let count = navigator.returnCount
-        focusSoon { keepFocus(tries: 8, for: count) }
+        focusSoon { keepFocus(tries: 8, for: count, held: 0) }
     }
 
     /// While Settings is built again, the old page or tvOS's bar can take the focus after the row
-    /// asked for it: a few tries until the row has it.
-    private func keepFocus(tries: Int, for count: Int) {
+    /// asked for it: a few tries until the row has it. Before the list took it, that takes three checks.
+    private func keepFocus(tries: Int, for count: Int, held: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             guard navigator.isReturning(count) else { return }
-            guard tries > 0, !hasFocus() else { return navigator.returned() }
-            takeFocus()
-            keepFocus(tries: tries - 1, for: count)
+            let hasFocus = hasFocus()
+            guard tries > 0, !hasFocus || (navigator.listWillTakeFocus && held < 2) else { return navigator.returned() }
+            if !hasFocus { takeFocus() }
+            keepFocus(tries: tries - 1, for: count, held: hasFocus ? held + 1 : held)
         }
     }
 

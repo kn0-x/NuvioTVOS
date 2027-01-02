@@ -50,6 +50,15 @@ enum PlayerQuickMenu: Hashable {
     }
 }
 
+/// Where the phone's page is in a quick menu.
+final class PlayerQuickMenuPhonePage {
+    fileprivate var page: PlayerQuickMenuPage = .root
+
+    var isRoot: Bool { page == .root }
+
+    func back() { page = page.above }
+}
+
 private enum PlayerQuickMenuPage: Equatable {
     case root
     case subtitleLanguage(String)
@@ -58,6 +67,11 @@ private enum PlayerQuickMenuPage: Equatable {
     case secondarySubtitleLanguage(String)
     case audioDialogue
     case audioLoudness
+
+    var above: PlayerQuickMenuPage {
+        if case .secondarySubtitleLanguage = self { return .secondarySubtitles }
+        return .root
+    }
 }
 
 private struct PlayerQuickMenuAnchorPreferenceKey: PreferenceKey {
@@ -88,7 +102,7 @@ struct PlayerControls: View {
     @State private var presetNameToSave = ""
     @State private var renamingPresetID: String?
     @State private var activeQuickMenu: PlayerQuickMenu?
-    @State private var quickMenuPage: PlayerQuickMenuPage = .root
+    @State private var shownQuickMenuPage: PlayerQuickMenuPage = .root
     @State private var quickMenuReturnFocusID: String?
     @State private var quickMenuPresentationID = UUID()
 
@@ -102,8 +116,28 @@ struct PlayerControls: View {
     @AppStorage(SettingsKey.playerShowCurrentTime) private var playerShowCurrentTime = true
     @AppStorage(SettingsKey.playerShowFinishTime) private var playerShowFinishTime = true
     @AppStorage(SettingsKey.streamBadgesInPlayer) private var streamBadgesInPlayer = false
-    @AppStorage(SettingsKey.loudnessNormalizer) private var loudnessNormalizer = false
-    @AppStorage(SettingsKey.loudnessTargetPreset) private var loudnessTargetPreset = "standard"
+    @AppStorage(SettingsKey.loudnessNormalizer) private var shownLoudnessNormalizer = false
+    @AppStorage(SettingsKey.loudnessTargetPreset) private var shownLoudnessTargetPreset = "standard"
+
+    /// Set when the phone's page asks for the menus (`PhonePlayerMenu`). Nothing of this view is on screen then, so
+    /// neither its state nor its settings may be read.
+    var phonePage: PlayerQuickMenuPhonePage?
+
+    private var quickMenuPage: PlayerQuickMenuPage {
+        get { phonePage?.page ?? shownQuickMenuPage }
+        nonmutating set { if let phonePage { phonePage.page = newValue } else { shownQuickMenuPage = newValue } }
+    }
+
+    private var loudnessNormalizer: Bool {
+        phonePage == nil ? shownLoudnessNormalizer : ProfileSettings.current.bool(forKey: SettingsKey.loudnessNormalizer)
+    }
+
+    private var loudnessTargetPreset: String {
+        get { phonePage == nil ? shownLoudnessTargetPreset : ProfileSettings.current.string(forKey: SettingsKey.loudnessTargetPreset) ?? "standard" }
+        nonmutating set {
+            if phonePage == nil { shownLoudnessTargetPreset = newValue } else { ProfileSettings.current.set(newValue, forKey: SettingsKey.loudnessTargetPreset) }
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -508,21 +542,14 @@ struct PlayerControls: View {
 
     private func handleQuickMenuBack() {
         guard activeQuickMenu != nil else { return }
-        switch quickMenuPage {
-        case .root:
-            closeQuickMenu()
-        case .secondarySubtitleLanguage(_):
-            quickMenuPage = .secondarySubtitles
-        case .subtitleLanguage(_), .subtitleStyle, .secondarySubtitles, .audioDialogue, .audioLoudness:
-            quickMenuPage = .root
-        }
+        if quickMenuPage == .root { closeQuickMenu() } else { quickMenuPage = quickMenuPage.above }
     }
 
     private func showQuickMenuPage(
         _ page: PlayerQuickMenuPage,
         returningTo focusID: String
     ) {
-        quickMenuReturnFocusID = focusID
+        if phonePage == nil { quickMenuReturnFocusID = focusID }
         quickMenuPage = page
     }
 
@@ -913,7 +940,7 @@ struct PlayerControls: View {
                 header: quickMenuTitle(for: menu),
                 items: builder.items,
                 canPopBack: quickMenuPage != .root,
-                initialFocusID: initialQuickMenuFocusID(for: menu)
+                initialFocusID: phonePage == nil ? initialQuickMenuFocusID(for: menu) : nil
             ),
             actions: builder.actions
         )
@@ -1423,22 +1450,31 @@ struct PlayerControls: View {
     }
 
     private var availableTransportButtons: [TVPlayerButton] {
-        playerButtonOrder.filter { button in
+        Self.buttons(playerButtonOrder, of: viewModel, hasStarted: didReportPlaybackStarted) { button in
             switch button {
-            case .pip:
-                return didReportPlaybackStarted && viewModel.isPictureInPictureSupported && playerShowPiP
-            case .episodes:
-                return viewModel.canShowEpisodesPanel && playerShowEpisodes
-            case .sources:
-                return viewModel.canShowSourcesPanel && playerShowSources
-            case .subtitles:
-                return didReportPlaybackStarted && canShowSubtitlePicker && playerShowSubtitles
-            case .audio:
-                return didReportPlaybackStarted && canShowAudioPicker && playerShowAudio
-            case .speed:
-                return didReportPlaybackStarted && playerShowSpeed
-            case .engine:
-                return didReportPlaybackStarted && playerShowEngineSwitch
+            case .pip: return playerShowPiP
+            case .episodes: return playerShowEpisodes
+            case .sources: return playerShowSources
+            case .subtitles: return playerShowSubtitles
+            case .audio: return playerShowAudio
+            case .speed: return playerShowSpeed
+            case .engine: return playerShowEngineSwitch
+            }
+        }
+    }
+
+    /// The buttons that make sense for what plays, without those hidden in Settings. The phone's page has the same ones.
+    static func buttons(
+        _ order: [TVPlayerButton], of viewModel: PlayerViewModel, hasStarted: Bool, isShown: (TVPlayerButton) -> Bool
+    ) -> [TVPlayerButton] {
+        order.filter { button in
+            guard isShown(button) else { return false }
+            switch button {
+            case .pip: return hasStarted && viewModel.isPictureInPictureSupported
+            case .episodes: return viewModel.canShowEpisodesPanel
+            case .sources: return viewModel.canShowSourcesPanel
+            case .subtitles: return hasStarted && viewModel.canPickSubtitles
+            case .audio, .speed, .engine: return hasStarted
             }
         }
     }
@@ -1447,12 +1483,6 @@ struct PlayerControls: View {
         let order = TVPlayerButtonOrder.currentOrder()
         guard playerButtonOrder != order else { return }
         playerButtonOrder = order
-    }
-
-    private var canShowSubtitlePicker: Bool { viewModel.canPickSubtitles }
-
-    private var canShowAudioPicker: Bool {
-        !viewModel.audioTracks.isEmpty || isPlaybackStarted
     }
 
     private var subtitleNoneOption: SubtitlePanelOption? {
@@ -1518,7 +1548,7 @@ struct PlayerControls: View {
                 moveFocus(to: origin)
             } else if viewModel.showNextEpisodeCard {
                 onFocusNextEpisode()
-            } else if viewModel.showSkipSegmentCard {
+            } else if viewModel.showSkipSegmentCard || viewModel.showMarkCard {
                 onFocusSkipSegment()
             } else {
                 moveFocus(to: origin)
@@ -1557,7 +1587,7 @@ struct PlayerControls: View {
             } else if let index = transportFocusOrder.firstIndex(of: origin),
                       index > 0 {
                 moveFocus(to: transportFocusOrder[index - 1])
-            } else if origin == transportFocusOrder.first, viewModel.showSkipSegmentCard {
+            } else if origin == transportFocusOrder.first, viewModel.showSkipSegmentCard || viewModel.showMarkCard {
                 onFocusSkipSegment()
             }
         case .right:
@@ -1599,7 +1629,9 @@ struct PlayerControls: View {
         }
     }
 
-    private var playbackSubtitle: String? {
+    private var playbackSubtitle: String? { Self.playbackSubtitle(of: viewModel) }
+
+    static func playbackSubtitle(of viewModel: PlayerViewModel) -> String? {
         let subtitle = viewModel.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !subtitle.isEmpty && subtitle != PlaybackMarkers.trailerSubtitle {
             let line = subtitle
@@ -2954,7 +2986,6 @@ private struct SeekPreviewTimelineCard: View {
     @ObservedObject var ticks: PlaybackClock
     let isScrubbing: Bool
     var isHoldingSeek: Bool = false
-    private var pendingSeekDelta: Double { clock.pendingSeekDelta }
     let image: CGImage?
     var isStale: Bool = false
     var naturalSize: CGSize = CGSize(width: 16, height: 9)
@@ -2966,13 +2997,12 @@ private struct SeekPreviewTimelineCard: View {
         if isScrubbing {
             return clock.scrubTarget ?? clock.position
         }
-        return min(max(clock.position + pendingSeekDelta, 0), max(clock.duration, 0))
+        return clock.targetPosition
     }
 
     var body: some View {
         GeometryReader { geo in
-            let duration = max(clock.duration, 0.001)
-            let fraction = CGFloat(min(max(target / duration, 0), 1))
+            let fraction = clock.fraction(at: target)
             let width = min(CGFloat(480), max(CGFloat(1), geo.size.width - 32))
             let cardSize = AppCardStyle.seekCardSize(
                 for: naturalSize,
@@ -3002,6 +3032,21 @@ extension PlaybackClock {
     /// that never ticks while they stay mounted at zero opacity.
     func ticks(controlsVisible: Bool) -> PlaybackClock {
         controlsVisible ? self : .stopped
+    }
+
+    /// Where the seek under way would land. Without a known length, no end stops it.
+    var targetPosition: Double {
+        min(max(position + pendingSeekDelta, 0), duration > 0 ? duration : .infinity)
+    }
+
+    /// The share of the film before `seconds`, 0 while its length is not known.
+    func fraction(at seconds: Double) -> CGFloat {
+        duration > 0 ? CGFloat(min(max(seconds / duration, 0), 1)) : 0
+    }
+
+    /// The time left after `seconds`, nil while the length is not known.
+    func remaining(at seconds: Double) -> Double? {
+        duration > 0 ? max(0, duration - seconds) : nil
     }
 }
 
@@ -3333,12 +3378,11 @@ private struct PlayerTimelineBar: View {
         if isScrubbing {
             return clock.scrubTarget ?? clock.position
         }
-        let position = clock.position + pendingSeekDelta
-        return min(max(position, 0), max(clock.duration, 0))
+        return clock.targetPosition
     }
 
     private var progress: CGFloat {
-        CGFloat(min(max(targetPosition / duration, 0), 1))
+        clock.fraction(at: targetPosition)
     }
 
     var body: some View {
@@ -3349,7 +3393,7 @@ private struct PlayerTimelineBar: View {
                 let trackHeight: CGFloat = 10
                 let h: CGFloat = (isTimelineFocused || isSeekingOrScrubbing) ? trackHeight + 2 : trackHeight
                 let needleHeight: CGFloat = 22
-                let originalProgress = CGFloat(min(max(clock.position / duration, 0), 1))
+                let originalProgress = clock.fraction(at: clock.position)
                 let originalX = min(max(w * originalProgress, 0), w)
                 let bottomOfTrack = geo.size.height / 2 + h / 2
                 // No chapter marks when that is off in Settings → Player Interface.
@@ -3453,7 +3497,7 @@ private struct PlayerTimelineBar: View {
                         name.count > 32 ? String(name.prefix(31)) + "…" : name
                     }
                     let elapsed = PlayerTime.formatted(time: targetPosition) + (chapter.map { " · " + $0 } ?? "")
-                    let remaining = "-" + PlayerTime.formatted(time: max(0, duration - targetPosition))
+                    let remaining = clock.remaining(at: targetPosition).map { "-" + PlayerTime.formatted(time: $0) } ?? ""
                     let elapsedHalfWidth = CGFloat(elapsed.count) * 6.5
                     let remainingWidth = CGFloat(remaining.count) * 13
                     let elapsedX = min(
@@ -3760,11 +3804,42 @@ struct NextEpisodeOverlay: View {
     }
 }
 
+/// In the place and the look of the Skip button, when there is nothing to skip because nobody knows it.
+struct MarkOverlay: View {
+    let label: String
+    let isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ThemeprintMark(bars: isFocused ? .black : .white)
+                .frame(width: 38, height: 38)
+                .frame(width: 46, height: 46)
+                .background { Circle().fill(isFocused ? Color.black.opacity(0.10) : Color.white.opacity(0.14)) }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label)
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundColor(isFocused ? .black : .white)
+                Text(L10n.string("player_mark_not_found", fallback: "Not found"))
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundColor(isFocused ? .black.opacity(0.62) : .white.opacity(0.62))
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 30)
+        .padding(.vertical, 12)
+        .fixedSize()
+        .modifier(PlayerGlassCapsuleBackground(filled: isFocused))
+        .animation(.easeInOut(duration: 0.18), value: isFocused)
+    }
+}
+
 struct SkipSegmentOverlay: View {
     let interval: SkipInterval
     let countdown: Int?
     var isFocused: Bool
     var targetsPostCredits: Bool = false
+    var showsHint: Bool = false
+    @AppStorage(SettingsKey.showSkipSource) private var showSkipSource = false
 
     var body: some View {
         // A capsule as wide as its text, like the transport buttons: glass at rest, plain white
@@ -3783,8 +3858,8 @@ struct SkipSegmentOverlay: View {
                     .font(.system(size: 26, weight: .bold))
                     .foregroundColor(isFocused ? .black : .white)
                 // Where another season's opening ends in this one isn't known until it was heard.
-                if interval.provider != OpeningSound.unsureProvider {
-                    Text(detailText)
+                if let detail = Self.detailText(for: interval, showSource: showSkipSource) {
+                    Text(detail)
                         .font(.system(size: 18, weight: .medium))
                         .foregroundColor(isFocused ? .black.opacity(0.62) : .white.opacity(0.62))
                         .contentTransition(.numericText())
@@ -3796,12 +3871,51 @@ struct SkipSegmentOverlay: View {
         .padding(.vertical, 12)
         .fixedSize()
         .modifier(PlayerGlassCapsuleBackground(filled: isFocused))
+        .overlay(alignment: .bottomLeading) {
+            // The menu under a held Select can't be seen, so a word about it. Under the capsule, which stays short.
+            Text(L10n.string("player_skip_hold", fallback: "Hold if it doesn't fit"))
+                .font(.system(size: 18, weight: .medium))
+                .foregroundColor(.white.opacity(0.85))
+                .shadow(color: .black.opacity(0.7), radius: 4)
+                .fixedSize()
+                .padding(.leading, 28)
+                .offset(y: 32)
+                .opacity(showsHint && isFocused ? 1 : 0)
+        }
         .animation(.easeInOut(duration: 0.18), value: isFocused)
         .animation(.easeInOut(duration: 0.18), value: countdown)
     }
 
-    private var detailText: String {
-        return "Ends at \(PlayerTime.formatted(time: interval.endTime))"
+    static func detailText(for interval: SkipInterval, showSource: Bool) -> String? {
+        let source = showSource ? interval.sourceLabel : nil
+        if interval.provider == OpeningSound.unsureProvider {
+            return source
+        }
+        let ends = "Ends at \(PlayerTime.formatted(time: interval.endTime))"
+        if let source {
+            return "\(ends) · \(source)"
+        }
+        return ends
+    }
+
+    static func optionSubtitle(for interval: SkipInterval?, showSource: Bool) -> String? {
+        guard showSource, let interval else { return nil }
+        let range = "\(PlayerTime.formatted(time: interval.startTime))–\(PlayerTime.formatted(time: interval.endTime))"
+        if let source = interval.sourceLabel {
+            return "\(range) · \(source)"
+        }
+        return range
+    }
+}
+
+extension SkipInterval {
+    var refusalLabel: String {
+        switch kindName {
+        case "opening": L10n.string("player_opening_does_not_fit", fallback: "Opening Doesn't Fit")
+        case "ending": L10n.string("player_ending_does_not_fit", fallback: "Ending Doesn't Fit")
+        case "credits": L10n.string("player_credits_do_not_fit", fallback: "Credits Don't Fit")
+        default: L10n.string("player_time_does_not_fit", fallback: "Doesn't Fit")
+        }
     }
 }
 
@@ -4217,6 +4331,7 @@ struct PlayerSettingsPanel: View {
     @ObservedObject var viewModel: PlayerViewModel
     let didReportPlaybackStarted: Bool
     var onClose: () -> Void
+    @AppStorage(SettingsKey.showSkipSource) private var showSkipSource = false
     /// The subtitle page's two readings, replaceable so that a test can count them.
     var subtitleOptions: @MainActor (PlayerViewModel, SubtitleSelectionSlot) -> [SubtitlePanelOption] = {
         subtitlePanelOptions(for: $0, slot: $1)
@@ -4287,6 +4402,8 @@ struct PlayerSettingsPanel: View {
         case loadingStatus
         case debugOverlay
         case refused(PlaybackChapters.Kind)
+        case refusedCredits
+        case marked
         case aspect(String)
         case style(StyleControl)
         /// A font in the Font list: a built-in option's name, or "custom:" and an added family.
@@ -4303,8 +4420,8 @@ struct PlayerSettingsPanel: View {
     }
 
     /// Swatches shown in the Text Color row (white, gray, yellow, blue, red, green).
-    private static let palette = ["#FFFFFF", "#C7C7C7", "#F2C94C", "#56CCF2", "#EB5757", "#6FCF97"]
-    private static let backgroundPalette = ["#000000", "#303030", "#FFFFFF", "#1F3A5F", "#5A1F2B", "#214D35"]
+    static let palette = ["#FFFFFF", "#C7C7C7", "#F2C94C", "#56CCF2", "#EB5757", "#6FCF97"]
+    static let backgroundPalette = ["#000000", "#303030", "#FFFFFF", "#1F3A5F", "#5A1F2B", "#214D35"]
 
     @State private var tab: Tab = .subtitles
     /// Gestures tab: the bindings, the action being recorded, and what the last change did.
@@ -4550,7 +4667,7 @@ struct PlayerSettingsPanel: View {
     private func discTitleCard(_ title: PlaybackDiscTitleInfo) -> some View {
         let isFocused = focus == .discTitle(title.id)
         let isSelected = viewModel.selectedDiscTitleId == title.id
-        let durationFormatted = formatTitleDuration(title.durationSeconds)
+        let durationFormatted = Self.formatTitleDuration(title.durationSeconds)
         let chapterText = title.chapterCount > 0 ? "\(title.chapterCount) chapters" : ""
         let detail = [durationFormatted, chapterText].filter { !$0.isEmpty }.joined(separator: " • ")
 
@@ -4590,7 +4707,7 @@ struct PlayerSettingsPanel: View {
         .focusEffectDisabledIfAvailable()
     }
 
-    private func formatTitleDuration(_ seconds: Double) -> String {
+    static func formatTitleDuration(_ seconds: Double) -> String {
         guard seconds > 0, seconds.isFinite else { return "" }
         let total = Int(seconds)
         let hours = total / 3600
@@ -4901,7 +5018,7 @@ struct PlayerSettingsPanel: View {
 
     /// The Auto Sync row's value: the correction (press for the original timing and back), or
     /// what kept the subtitle as it is (press to try again).
-    private func autoSyncValue(_ state: SubtitleAutoSyncState, usingOriginal: Bool) -> String {
+    static func autoSyncValue(_ state: SubtitleAutoSyncState, usingOriginal: Bool) -> String {
         switch state {
         case .checking:
             return L10n.string("player_subtitle_autosync_checking", fallback: "Checking…")
@@ -4993,7 +5110,7 @@ struct PlayerSettingsPanel: View {
                        let state = viewModel.subtitleAutoSyncStates[subtitle.url] {
                         cycleRow(
                             title: L10n.string("player_subtitle_autosync", fallback: "AutoSubSync"),
-                            value: autoSyncValue(state, usingOriginal: viewModel.isSubtitleAutoSyncUsingOriginal(subtitle.url)),
+                            value: Self.autoSyncValue(state, usingOriginal: viewModel.isSubtitleAutoSyncUsingOriginal(subtitle.url)),
                             focusKey: .autoSync
                         ) {
                             if case .synced = state {
@@ -5184,6 +5301,10 @@ struct PlayerSettingsPanel: View {
     /// keys Settings → Subtitle Style edits), and re-applies it to mpv live.
     private func updateStyle(_ mutate: (inout SubtitleStyle) -> Void) {
         mutate(&style)
+        Self.keep(style, for: viewModel)
+    }
+
+    static func keep(_ style: SubtitleStyle, for viewModel: PlayerViewModel) {
         let defaults = ProfileSettings.current
         style.applyToDefaults(defaults)
         let targetID = SubtitleStylePresetStore.shared.savedPresetID(defaults: defaults)
@@ -5935,6 +6056,17 @@ struct PlayerSettingsPanel: View {
                     VStack(spacing: 12) {
                         refuseRow(.opening, title: L10n.string("player_opening_does_not_fit", fallback: "Opening Doesn't Fit"))
                         refuseRow(.ending, title: L10n.string("player_ending_does_not_fit", fallback: "Ending Doesn't Fit"))
+                        if let areRefused = viewModel.areCreditsRefused {
+                            simpleRow(
+                                title: L10n.string("player_credits_do_not_fit", fallback: "Credits Don't Fit"),
+                                subtitle: SkipSegmentOverlay.optionSubtitle(for: viewModel.pictureSkipIntervals.first, showSource: showSkipSource),
+                                isSelected: areRefused, focusKey: .refusedCredits, isRefusal: true
+                            ) {
+                                viewModel.refuseCredits()
+                            }
+                        }
+
+                        if viewModel.canMark { markRow }
 
                         toggleRow(
                             title: L10n.string("playback_show_loading_status", fallback: "Show loading status"),
@@ -5973,7 +6105,24 @@ struct PlayerSettingsPanel: View {
     @ViewBuilder
     private func refuseRow(_ kind: PlaybackChapters.Kind, title: String) -> some View {
         if let isRefused = viewModel.isRefused(kind) {
-            simpleRow(title: title, isSelected: isRefused, focusKey: .refused(kind)) { viewModel.refuse(kind) }
+            simpleRow(
+                title: title,
+                subtitle: SkipSegmentOverlay.optionSubtitle(for: viewModel.segment(kind), showSource: showSkipSource),
+                isSelected: isRefused,
+                focusKey: .refused(kind),
+                isRefusal: true
+            ) { viewModel.refuse(kind) }
+        }
+    }
+
+    /// Sets the times by hand.
+    private var markRow: some View {
+        simpleRow(
+            title: L10n.string("player_mark_by_hand", fallback: "Mark by Hand"),
+            subtitle: viewModel.isMarkingFilm ? L10n.string("player_mark_row_movie", fallback: "Credits or a scene in them") : L10n.string("player_mark_row_episode", fallback: "Opening, ending or a scene"),
+            isSelected: !viewModel.markedSkipIntervals.isEmpty, focusKey: .marked
+        ) {
+            viewModel.startMarking()
         }
     }
 
@@ -6316,29 +6465,48 @@ struct PlayerSettingsPanel: View {
 
     private func simpleRow(
         title: String,
+        subtitle: String? = nil,
         isSelected: Bool,
         focusKey: Focus,
+        isRefusal: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         let isFocused = focus == focusKey
+        // A darker red on the focused row's white.
+        let color: Color = isRefusal ? (isFocused ? Color(red: 0.78, green: 0.08, blue: 0.10) : Color(red: 1, green: 0.42, blue: 0.40)) : isFocused ? .black : .white
         return Button(action: action) {
             HStack(spacing: 14) {
-                Text(title)
-                    .font(.system(size: 27, weight: .semibold))
-                    .foregroundColor(isFocused ? .black : .white)
-                    .lineLimit(1)
+                if let subtitle {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.system(size: 27, weight: .semibold))
+                            .foregroundColor(color)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundColor(isFocused ? .black.opacity(0.65) : .white.opacity(0.62))
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text(title)
+                        .font(.system(size: 27, weight: .semibold))
+                        .foregroundColor(color)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 8)
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 25, weight: .bold))
-                        .foregroundColor(isFocused ? .black : .white)
+                        .foregroundColor(color)
                 }
             }
             .padding(.horizontal, 26)
-            .frame(height: 68)
+            .padding(.vertical, subtitle == nil ? 0 : 10)
+            .frame(minHeight: 68)
+            .frame(height: subtitle == nil ? 68 : nil)
             .background(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(isFocused ? Color.white : Color.white.opacity(0.07))
+                    .fill(isFocused ? Color.white : isRefusal ? Color.red.opacity(0.18) : Color.white.opacity(0.07))
             )
         }
         .buttonStyle(PosterCardButtonStyle())

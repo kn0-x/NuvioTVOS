@@ -20,7 +20,7 @@ What it reads, from the source alone:
 - the grouped Settings page (`SettingsLeaf`) and section the row is placed on, from the
   `.settingsLeaf` tag on the row or the `.settingsPlaces` tag on its group, from
   `SettingsPageOnly(leaf:)` on a view drawn on one page only, or from the page that draws the
-  row's view whole (`if leaf == .addons` in `SettingsView.groupedPane`). A row on a page
+  row's view whole (`if leaf == .addons` in `SettingsView.leafContent` or `.groupedPane`). A row on a page
   Settings opens takes the page and section of what opens that page;
 - the settings of an editor opened for one item (a server, a collection; `EDITORS` below):
   a search lands on the row that adds one (or on the list) and says to open one.
@@ -61,6 +61,7 @@ CATEGORIES = {
 # draws as pages of their own, such as Add-ons, are found on those pages instead.
 PAGES = {
     ("AppearanceSettingsView", "showingCustomPosterSettings"): "customPosters",
+    ("AppearanceSettingsView", "showingCardDepthSettings"): "cardDepth",
     ("LayoutDiscoverySettingsView", "showingStreamListEditor"): "streamList",
     ("StreamListStyleEditor", "showingBadgeManager"): "streamBadges",
     ("IntegrationSettingsView", "showingTraktSettings"): "trakt",
@@ -78,6 +79,7 @@ PAGES = {
     ("SubtitleStyleEditor", "showingPresetsSheet"): "subtitlePresets",
     ("AboutSettingsView", "showingSideloadUpdates"): "sideloadUpdates",
     ("UsenetSettingsSection", "showingUsenetSettings"): "usenetSettings",
+    ("PlaybackSettingsView", "showingThemeprint"): "themeprint",
 }
 
 # Editors of one item (a server, a collection, a badge group), opened from a list: their
@@ -124,11 +126,13 @@ KEYWORDS: dict[str | tuple[str, str], list[str]] = {
     "settings_top_navigation": ["tabs", "tab bar", "menu"],
     "phone_remote": ["remote control", "iphone", "android", "telefon", "ovladač"],
     "phone_remote_qr": ["qr", "iphone", "android", "connect", "telefon"],
+    "phone_episodes": ["notification", "notifications", "new episode", "iphone", "ipad", "calendar", "upozornění"],
     "phone_remote_forget": ["reset", "disconnect", "remove phone", "new code", "telefon"],
     "nav_downloads": ["offline", "downloading", "download to", "save to", "record tv", "dvr", "pvr", "webdav", "free space", "stahování", "stažené", "nahrávání", "nahrávky"],
     "settings_nuvio_rail": ["rail", "dock", "navigation"],
     "settings_desktop_layout": ["desktop", "grouped", "groups", "pages", "flat", "classic", "categories", "settings layout"],
     "tvos_settings_custom_poster_url": ["rpdb", "top posters", "pictorium", "artwork"],
+    "tvos_settings_card_depth_title": ["liquid glass", "glass", "card depth", "edge glow", "sheen", "subtle", "balanced", "bold"],
     "tvos_settings_nuvio_branding": ["launch screen", "splash", "logo"],
     "tvos_settings_seasonal_effects": ["christmas", "santa", "hat", "snow", "holiday", "winter", "festive"],
     "tvos_settings_app_icon": ["liquid glass", "arctic blue", "emerald", "rose gold", "copper", "graphite", "nuviotvos", "home screen icon"],
@@ -150,6 +154,7 @@ KEYWORDS: dict[str | tuple[str, str], list[str]] = {
     "tmdb_collections_title": ["folders", "groups", "import", "export"],
     "tvos_settings_stream_list": ["sources", "links", "picker", "badges"],
     "tvos_settings_nuvio_badges": ["hdr", "4k", "quality"],
+    "tvos_layout_catalog_quality_badges": ["4k", "hd", "bd", "blu-ray", "bluray", "remux", "digital", "hdr", "resolution", "source", "format", "quality", "badge", "badges", "hero", "details", "catalog"],
     "tvos_settings_details_parental_guide": ["age rating", "content warning", "advisory", "kids"],
     "tvos_settings_episode_spoilers": ["blur", "unwatched"],
     "layout_show_premieres_in_cw": ["series premiere", "pilot", "first episode", "s1e1", "new series", "library", "next up", "cw"],
@@ -197,6 +202,8 @@ KEYWORDS: dict[str | tuple[str, str], list[str]] = {
     "player_show_downloads": ["download progress", "recording progress", "pause screen", "průběh stahování"],
     "tvos_settings_player_engine": ["aether", "aetherengine", "mpv", "mpvkit", "avplayer", "decoder", "video player"],
     "tvos_settings_external_player": ["infuse", "vlc", "outplayer", "senplayer"],
+    "tvos_settings_external_player_scope": ["movies only", "series only", "content type"],
+    "tvos_settings_promote_last_played_source": ["promote", "source order", "keep order"],
     "tvos_settings_frame_rate_matching": ["fps", "hz", "24p", "refresh rate", "judder", "afr", "match content"],
     "tvos_settings_audio_video_processing": ["hdr", "tone mapping", "loudness", "binaural", "atmos", "dts", "earc", "bitstream", "passthrough", "deinterlace"],
     "tvos_settings_truehd_spatial_audio": ["truehd", "atmos", "dtsx", "dts", "surround", "lpcm", "earc", "5.1", "7.1"],
@@ -221,9 +228,16 @@ KEYWORDS: dict[str | tuple[str, str], list[str]] = {
     "tvos_playback_player_buttons": ["transport controls", "osd", "pip", "picture in picture", "speed"],
     "tvos_settings_chapters_skip": ["skip intro", "skip credits", "introdb", "aniskip"],
     "auto_skip_intro": ["skip intro", "introdb", "aniskip"],
-    "tvos_settings_opening_ahead": ["skip intro", "skip opening", "skip ending", "second connection", "find ahead", "dopředu", "druhé spojení"],
-    "tvos_settings_opening_by_sound": ["skip intro", "skip opening", "skip ending", "fingerprint", "animethemes", "shazam", "podle zvuku", "znělka"],
+    "tvos_settings_opening_ahead": ["skip intro", "skip opening", "skip ending", "second connection", "find ahead", "themeprint", "dopředu", "druhé spojení"],
+    "tvos_settings_opening_by_sound": ["skip intro", "skip opening", "skip ending", "fingerprint", "animethemes", "shazam", "themeprint", "recognize openings", "anime movies", "podle zvuku", "znělka", "anime filmy"],
+    "tvos_settings_themeprint": [
+        "skip intro", "skip credits", "skip opening", "skip ending", "post-credits", "scene after the credits", "fingerprint", "share", "sharing", "share openings", "share credits",
+        "don't share", "database", "github", "anonymous", "account", "sdílení", "sdílet", "databáze", "anonymně", "znělky", "titulky",
+    ],
+    "tvos_settings_credits_ahead": ["skip credits", "end credits", "movie credits", "second connection", "find ahead", "25 minutes", "themeprint", "dopředu", "25 minut"],
+    "tvos_settings_credits_by_picture": ["skip credits", "end credits", "closing credits", "film", "movie credits", "post-credits", "scene after the credits", "memory", "themeprint", "závěrečné titulky", "potitulková scéna", "scéna po titulcích", "podle obrazu"],
     "auto_skip_movie_credits": ["skip credits"],
+    "tvos_settings_offer_marking": ["mark opening", "mark ending", "mark credits", "by hand", "manually", "set the opening", "themeprint", "not found", "označit", "ručně"],
     "tvos_settings_auto_play_next_episode": ["binge", "up next"],
     "tvos_settings_still_watching_prompt": ["binge", "idle", "sleep", "auto pause", "countdown"],
     "settings_essential_mode_title": ["simple", "basic", "advanced", "beginner", "minimal", "mode"],
@@ -244,6 +258,7 @@ KEYWORDS: dict[str | tuple[str, str], list[str]] = {
     "tvos_settings_text_size": ["font size", "subtitle size", "caption size"],
     # Advanced & About
     "tvos_settings_playback_debug_overlay": ["stats", "hud", "nerd stats", "bitrate", "codec", "telemetry", "runway"],
+    "tvos_settings_show_skip_source": ["skip intro", "skip ending", "introdb", "chapters", "opening", "sound", "provider", "source", "debug"],
     "release_update_details": ["changelog", "release notes", "what's new"],
     "settings_clear_cache": ["storage", "reset cache"],
     "sideload_updates_title": ["ota", "ipa", "sideload", "atvloadly"],
@@ -269,6 +284,7 @@ SUBTITLE_OVERRIDES: dict[str, tuple[str, str]] = {
 # on its group.
 ROWS = {
     "SettingsToggleRow": "toggle",
+    "SettingsMarkingRow": "toggle",
     "SettingsOptionRow": "option",
     "SettingsChoiceRow": "choice",
     "SettingsStepperRow": "stepper",
@@ -533,17 +549,17 @@ def innermost(structs: dict[str, Struct], pos: int) -> Struct | None:
 
 def whole_page_views(masked: str, structs: dict[str, Struct]) -> list[tuple[int, int, str]]:
     """Pages grouped Settings fills with one view drawn whole, as `if leaf == .addons {
-    AddonsSettingsSection(...) }` in `SettingsView.groupedPane`: (start, end, page) of each
+    AddonsSettingsSection(...) }` in `SettingsView.leafContent` or `.groupedPane`: (start, end, page) of each
     branch."""
     view = structs.get("SettingsView")
-    pane = view and re.compile(r'\bvar groupedPane: some View \{').search(masked, *view.body)
-    if not pane:
+    if not view:
         return []
-    lo, hi = pane.end() - 1, match_close(masked, pane.end() - 1)
     branches = []
-    for m in re.compile(r'\bif leaf == \.([A-Za-z0-9_]+)\s*\{').finditer(masked, lo, hi):
-        brace = m.end() - 1
-        branches.append((brace, match_close(masked, brace), m.group(1)))
+    for pane in re.compile(r'\b(?:var groupedPane: some View|func leafContent\(_ leaf: SettingsLeaf\) -> some View) \{').finditer(masked, *view.body):
+        lo, hi = pane.end() - 1, match_close(masked, pane.end() - 1)
+        for m in re.compile(r'\bif leaf == \.([A-Za-z0-9_]+)\s*\{').finditer(masked, lo, hi):
+            brace = m.end() - 1
+            branches.append((brace, match_close(masked, brace), m.group(1)))
     return branches
 
 

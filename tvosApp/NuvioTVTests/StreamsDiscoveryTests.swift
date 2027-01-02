@@ -3096,6 +3096,71 @@ final class StreamsDiscoveryTests: XCTestCase {
         XCTAssertEqual(servers.map(\.streamRequestCount), [2, 2], "Refresh asks each add-on again")
         XCTAssertEqual(viewModel.uiState.streams.map(\.name), ["first", "second"])
     }
+
+    /// An add-on that did not answer was never asked for the title: it can't be said not to support it.
+    @MainActor
+    func testAnAddonThatCannotBeReachedIsNotSaidToNotSupportTheTitle() async throws {
+        let unreachable = StreamAddonPreference(url: "http://127.0.0.1:9/manifest.json", name: "Unreachable")
+
+        let alone = try await discover(besides: [unreachable])
+        XCTAssertEqual(alone.emptyStateReason, .addonsUnreachable(["Unreachable"]))
+        let besideAnother = try await discover(answeringIdPrefix: "kitsu:", besides: [unreachable])
+        XCTAssertEqual(besideAnother.emptyStateReason, .addonsUnreachable(["Unreachable"]))
+
+        XCTAssertEqual(
+            StreamPickerListBuilder.unreachableAddonsDetail(["First", "Second"]),
+            "First could not be reached\nSecond could not be reached"
+        )
+    }
+
+    @MainActor
+    func testAddonsThatAnswerKeepTheirEmptyState() async throws {
+        let unsupported = try await discover(answeringIdPrefix: "kitsu:")
+        XCTAssertEqual(unsupported.emptyStateReason, .noCompatibleAddons)
+
+        let unreachable = StreamAddonPreference(url: "http://127.0.0.1:9/manifest.json", name: "Unreachable")
+        let supported = try await discover(answeringIdPrefix: "tt", besides: [unreachable])
+        XCTAssertEqual(supported.emptyStateReason, .noStreamsFound)
+        XCTAssertEqual(supported.groups.map(\.displayName), ["Answering"])
+    }
+
+    /// The end of a search for a film by the add-ons in `others` and, with an id prefix, one that answers without a stream.
+    @MainActor
+    private func discover(
+        answeringIdPrefix: String? = nil,
+        besides others: [StreamAddonPreference] = []
+    ) async throws -> StreamsDiscoveryState {
+        let previousProfileID = ProfileSettings.activeProfileID
+        let previousProfileIsPrimary = ProfileSettings.isPrimaryProfileStore(ProfileSettings.current)
+        let testProfileID = "unreachable-addon-\(UUID().uuidString)"
+        ProfileSettings.setActiveProfile(testProfileID, isPrimary: false)
+        defer {
+            StreamsRepository.shared.resetForProfileChange()
+            if let previousProfileID {
+                ProfileSettings.setActiveProfile(previousProfileID, isPrimary: previousProfileIsPrimary)
+            } else {
+                ProfileSettings.clearActiveProfile()
+            }
+            UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(testProfileID)")
+        }
+
+        var preferences = others
+        var server: LocalDelayedStreamAddonServer?
+        defer { server?.stop() }
+        if let answeringIdPrefix {
+            let answering = try LocalDelayedStreamAddonServer(
+                manifestJSON: #"{"id":"test.answering","version":"1.0.0","name":"Answering","resources":["stream"],"types":["movie"],"idPrefixes":["\#(answeringIdPrefix)"]}"#,
+                streamsJSON: #"{"streams":[]}"#,
+                streamDelaySeconds: 0
+            )
+            server = answering
+            preferences.append(StreamAddonPreference(url: try await answering.start().absoluteString))
+        }
+        CinemetaCatalogRepository.setConfiguredStreamAddonPreferences(preferences, in: ProfileSettings.current)
+
+        _ = await StreamsRepository.shared.collectStreams(type: "movie", videoId: "tt1234567", forceRefresh: true)
+        return StreamsRepository.shared.state
+    }
 }
 
 private final class MemoryJellyfinCredentialStorage: JellyfinCredentialStorage {
@@ -3313,6 +3378,126 @@ final class NextEpisodeEarlyMatchTests: XCTestCase {
                 cachedOnly: false
             )
         )
+    }
+
+    func testCachedDiscoveryExpiresAfterLifetime() {
+        let now = Date()
+        let fresh = now.addingTimeInterval(-(StreamsRepository.cachedResultLifetime - 10))
+        let expired = now.addingTimeInterval(-StreamsRepository.cachedResultLifetime)
+        let future = now.addingTimeInterval(10)
+
+        XCTAssertTrue(
+            StreamsRepository.shouldReuseCachedDiscovery(
+                requestConfigurationMatches: true,
+                hasResolvedTargets: true,
+                isAnyLoading: false,
+                hasEmptyStateReason: false,
+                completedAt: fresh,
+                now: now,
+                forceRefresh: false
+            )
+        )
+        XCTAssertFalse(
+            StreamsRepository.shouldReuseCachedDiscovery(
+                requestConfigurationMatches: true,
+                hasResolvedTargets: true,
+                isAnyLoading: false,
+                hasEmptyStateReason: false,
+                completedAt: expired,
+                now: now,
+                forceRefresh: false
+            )
+        )
+        XCTAssertFalse(
+            StreamsRepository.shouldReuseCachedDiscovery(
+                requestConfigurationMatches: true,
+                hasResolvedTargets: true,
+                isAnyLoading: false,
+                hasEmptyStateReason: false,
+                completedAt: future,
+                now: now,
+                forceRefresh: false
+            )
+        )
+        XCTAssertTrue(
+            StreamsRepository.shouldReuseCachedDiscovery(
+                requestConfigurationMatches: true,
+                hasResolvedTargets: false,
+                isAnyLoading: true,
+                hasEmptyStateReason: false,
+                completedAt: expired,
+                now: now,
+                forceRefresh: false
+            )
+        )
+        XCTAssertFalse(
+            StreamsRepository.shouldReuseCachedDiscovery(
+                requestConfigurationMatches: true,
+                hasResolvedTargets: true,
+                isAnyLoading: false,
+                hasEmptyStateReason: false,
+                completedAt: fresh,
+                now: now,
+                forceRefresh: true
+            )
+        )
+    }
+
+    @MainActor
+    func testInvalidateForFreshReloadClearsReuseAndIgnoresStoredAnswers() async throws {
+        let previousProfileID = ProfileSettings.activeProfileID
+        let previousProfileIsPrimary = ProfileSettings.isPrimaryProfileStore(ProfileSettings.current)
+        let testProfileID = "streams-invalidate-fresh-\(UUID().uuidString)"
+        ProfileSettings.setActiveProfile(testProfileID, isPrimary: false)
+        URLCache.shared.removeAllCachedResponses()
+        defer {
+            StreamsRepository.shared.resetForProfileChange()
+            URLCache.shared.removeAllCachedResponses()
+            if let previousProfileID {
+                ProfileSettings.setActiveProfile(previousProfileID, isPrimary: previousProfileIsPrimary)
+            } else {
+                ProfileSettings.clearActiveProfile()
+            }
+            UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(testProfileID)")
+        }
+
+        let server = try LocalDelayedStreamAddonServer(
+            manifestJSON: #"{"id":"test.fresh","version":"1.0.0","name":"fresh","resources":["stream"],"types":["movie"],"idPrefixes":["tt"]}"#,
+            streamsJSON: #"{"streams":[{"url":"https://addon.example.test/fresh.mkv","name":"fresh"}]}"#,
+            streamDelaySeconds: 0,
+            cacheControl: "max-age=3600, public"
+        )
+        defer { server.stop() }
+        let manifestURL = try await server.start()
+        CinemetaCatalogRepository.setConfiguredStreamAddonPreferences(
+            [StreamAddonPreference(url: manifestURL.absoluteString, enabled: true)],
+            in: ProfileSettings.current
+        )
+
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(10)
+            while !condition(), Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+            XCTAssertTrue(condition())
+        }
+
+        StreamsRepository.shared.load(type: "movie", videoId: "tt7654321")
+        try await waitUntil { !StreamsRepository.shared.state.isAnyLoading }
+        XCTAssertEqual(server.streamRequestCount, 1)
+
+        // Regular load reuses cached discovery.
+        StreamsRepository.shared.load(type: "movie", videoId: "tt7654321")
+        try await waitUntil { !StreamsRepository.shared.state.isAnyLoading }
+        XCTAssertEqual(server.streamRequestCount, 1)
+
+        // Wait for URLCache entry to be stored.
+        let streamURL = manifestURL.deletingLastPathComponent().appendingPathComponent("stream/movie/tt7654321.json")
+        try await waitUntil { URLCache.shared.cachedResponse(for: URLRequest(url: streamURL)) != nil }
+
+        // invalidateForFreshReload forces the next load to bypass both in-memory reuse and URLCache.
+        StreamsRepository.shared.invalidateForFreshReload(type: "movie", videoId: "tt7654321")
+        StreamsRepository.shared.load(type: "movie", videoId: "tt7654321")
+        try await waitUntil { !StreamsRepository.shared.state.isAnyLoading }
+        XCTAssertEqual(server.streamRequestCount, 2)
     }
 }
 

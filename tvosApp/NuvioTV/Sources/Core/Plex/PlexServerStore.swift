@@ -24,10 +24,21 @@ struct PlexServerConfig: Codable, Identifiable, Equatable {
     /// count from here too, so a sync that fails waits the usual interval
     /// instead of running again on the next stream list.
     var lastSyncAttemptDate: Date?
-    /// Libraries too large to sync (past what was left of the server's
+    /// Libraries too large to sync (past what was left of the global
     /// `PlexClient.syncItemLimit`) by id, with the item count the server reported, or 0 when it
     /// didn't say. A stream list asks the server about its title instead.
     var oversizedLibraries: [String: Int]?
+    /// User explicitly disconnected/disabled this server; prevents auto-connect and sync.
+    var isDisabled: Bool = false
+    /// User explicitly modified library selections; prevents auto-picking all video libraries.
+    var hasCustomizedLibraries: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, displayName, baseURLString, isOwned, selectedLibraryIDs
+        case lastSyncDate, lastSyncTitleCount, syncAutomatically
+        case watchStateReadAt, libraryChangeMarkers, lastSyncAttemptDate, oversizedLibraries
+        case isDisabled, hasCustomizedLibraries
+    }
 
     init(
         id: String,
@@ -37,7 +48,9 @@ struct PlexServerConfig: Codable, Identifiable, Equatable {
         selectedLibraryIDs: [String] = [],
         lastSyncDate: Date? = nil,
         lastSyncTitleCount: Int? = nil,
-        syncAutomatically: Bool = true
+        syncAutomatically: Bool = true,
+        isDisabled: Bool = false,
+        hasCustomizedLibraries: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -47,10 +60,44 @@ struct PlexServerConfig: Codable, Identifiable, Equatable {
         self.lastSyncDate = lastSyncDate
         self.lastSyncTitleCount = lastSyncTitleCount
         self.syncAutomatically = syncAutomatically
+        self.isDisabled = isDisabled
+        self.hasCustomizedLibraries = hasCustomizedLibraries
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        baseURLString = try container.decode(String.self, forKey: .baseURLString)
+        isOwned = try container.decode(Bool.self, forKey: .isOwned)
+        selectedLibraryIDs = try container.decode([String].self, forKey: .selectedLibraryIDs)
+        lastSyncDate = try container.decodeIfPresent(Date.self, forKey: .lastSyncDate)
+        lastSyncTitleCount = try container.decodeIfPresent(Int.self, forKey: .lastSyncTitleCount)
+        syncAutomatically = try container.decode(Bool.self, forKey: .syncAutomatically)
+        watchStateReadAt = try container.decodeIfPresent(Int64.self, forKey: .watchStateReadAt)
+        libraryChangeMarkers = try container.decodeIfPresent([String: String].self, forKey: .libraryChangeMarkers)
+        lastSyncAttemptDate = try container.decodeIfPresent(Date.self, forKey: .lastSyncAttemptDate)
+        oversizedLibraries = try container.decodeIfPresent([String: Int].self, forKey: .oversizedLibraries)
+        isDisabled = try container.decodeIfPresent(Bool.self, forKey: .isDisabled) ?? false
+        hasCustomizedLibraries = try container.decodeIfPresent(Bool.self, forKey: .hasCustomizedLibraries) ?? false
     }
 
     var baseURL: URL? {
         baseURLString.isEmpty ? nil : URL(string: baseURLString)
+    }
+
+    /// This server with the address and the sync state of `here`, this Apple TV's own copy. Without
+    /// one, it has not synced here. With no library picked, the date stays: it says they were unpicked.
+    func keepingSyncState(of here: PlexServerConfig?) -> PlexServerConfig {
+        var kept = self
+        kept.baseURLString = here?.baseURLString ?? baseURLString
+        kept.lastSyncDate = here?.lastSyncDate ?? (selectedLibraryIDs.isEmpty ? lastSyncDate : nil)
+        kept.lastSyncTitleCount = here?.lastSyncTitleCount
+        kept.watchStateReadAt = here?.watchStateReadAt
+        kept.libraryChangeMarkers = here?.libraryChangeMarkers
+        kept.lastSyncAttemptDate = here?.lastSyncAttemptDate
+        kept.oversizedLibraries = here?.oversizedLibraries
+        return kept
     }
 }
 
@@ -63,6 +110,7 @@ final class PlexServerStore: ObservableObject {
     static let changedNotification = Notification.Name("nuvio.tv.plex.servers.changed")
 
     @Published private(set) var servers: [PlexServerConfig] = []
+    @Published private(set) var removedServerIDs: Set<String> = []
     @Published private(set) var accountName: String?
 
     private init() {
@@ -74,7 +122,9 @@ final class PlexServerStore: ObservableObject {
     }
 
     func reload() {
+        ProfileSettings.keepOwnServers(from: SettingsKey.plexServers, under: SettingsKey.plexServersHere)
         servers = Self.loadServers()
+        removedServerIDs = Self.loadRemovedServerIDs()
         accountName = ProfileSettings.current.string(forKey: SettingsKey.plexAccountName)
     }
 
@@ -106,9 +156,11 @@ final class PlexServerStore: ObservableObject {
     /// Adds servers the account can reach and refreshes names and tokens of
     /// ones already added, keeping each server's library choices. Starts from the
     /// stored list, like every change here: a settings sync may have just written it.
+    /// Servers the user explicitly deleted are skipped so they aren't resurrected.
     func merge(_ resources: [PlexResource]) {
         var updated = Self.loadServers()
         for resource in resources {
+            if removedServerIDs.contains(resource.clientIdentifier) { continue }
             if let token = resource.accessToken, !token.isEmpty {
                 PlexCredentialStore.save(token, forServerID: resource.clientIdentifier)
             }
@@ -127,6 +179,9 @@ final class PlexServerStore: ObservableObject {
     }
 
     func upsert(_ server: PlexServerConfig) {
+        if removedServerIDs.remove(server.id) != nil {
+            persistRemovedServerIDs(removedServerIDs)
+        }
         var updated = Self.loadServers()
         if let index = updated.firstIndex(where: { $0.id == server.id }) {
             updated[index] = server
@@ -137,6 +192,8 @@ final class PlexServerStore: ObservableObject {
     }
 
     func remove(_ serverID: String) {
+        removedServerIDs.insert(serverID)
+        persistRemovedServerIDs(removedServerIDs)
         persist(Self.loadServers().filter { $0.id != serverID })
         PlexCredentialStore.remove(forServerID: serverID)
         PlexLibraryIndex.shared.removeAll(forServerID: serverID)
@@ -153,6 +210,8 @@ final class PlexServerStore: ObservableObject {
         PlexCredentialStore.removeAccountToken()
         PlexCredentialStore.removeOwnerToken()
         ProfileSettings.current.removeObject(forKey: SettingsKey.plexAccountName)
+        ProfileSettings.current.removeObject(forKey: SettingsKey.plexRemovedServerIDs)
+        removedServerIDs = []
         accountName = nil
         persist([])
     }
@@ -161,14 +220,31 @@ final class PlexServerStore: ObservableObject {
         self.servers = servers
         if let data = try? JSONEncoder().encode(servers) {
             ProfileSettings.current.set(data, forKey: SettingsKey.plexServers)
+            ProfileSettings.current.set(data, forKey: SettingsKey.plexServersHere)
         }
         NotificationCenter.default.post(name: Self.changedNotification, object: nil)
+    }
+
+    private func persistRemovedServerIDs(_ ids: Set<String>) {
+        if ids.isEmpty {
+            ProfileSettings.current.removeObject(forKey: SettingsKey.plexRemovedServerIDs)
+        } else if let data = try? JSONEncoder().encode(Array(ids).sorted()) {
+            ProfileSettings.current.set(data, forKey: SettingsKey.plexRemovedServerIDs)
+        }
     }
 
     nonisolated static func loadServers(in settings: UserDefaults = ProfileSettings.current) -> [PlexServerConfig] {
         guard let data = settings.data(forKey: SettingsKey.plexServers),
               let servers = try? JSONDecoder().decode([PlexServerConfig].self, from: data) else { return [] }
-        return servers
+        guard let dataHere = settings.data(forKey: SettingsKey.plexServersHere),
+              let here = try? JSONDecoder().decode([PlexServerConfig].self, from: dataHere) else { return servers }
+        return servers.map { server in server.keepingSyncState(of: here.first { $0.id == server.id }) }
+    }
+
+    nonisolated static func loadRemovedServerIDs(in settings: UserDefaults = ProfileSettings.current) -> Set<String> {
+        guard let data = settings.data(forKey: SettingsKey.plexRemovedServerIDs),
+              let ids = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Set(ids)
     }
 }
 

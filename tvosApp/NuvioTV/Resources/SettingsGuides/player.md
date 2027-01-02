@@ -16,7 +16,7 @@ The control bar has the timeline (with "Ends at" the time it ends), and buttons 
 - **Sources**: the same stream list as before playback, to switch to another stream. Playback continues from the same position.
 - **Next Episode** near the end (Up Next, with Auto-Play when it's on in Settings › Playback; "Auto-Play cancelled" if you stop it).
 - Live TV: **Previous Channel**, **Next Channel**, **Live Channels**, **Multiview** (see the Live TV guide).
-- Skip buttons for intros, recaps, endings, previews of the next episode, credits and post-credits scenes when Nuvio knows them (Plex markers, IntroDB, the file's chapters, or the sound of the song; see the guide Openings and Endings by Sound).
+- Skip buttons for intros, recaps, endings, previews of the next episode, credits and post-credits scenes when Nuvio knows them (Plex markers, IntroDB, the file's chapters, the sound of the song, or pictures of a movie's end; see the guide Themeprint: Openings, Endings and Credits).
 
 ## InSight (swipe down)
 
@@ -62,7 +62,7 @@ For a disc image (ISO, Blu-ray folder): the disc's titles, to pick the main film
 
 ### Audio
 - The file's audio tracks.
-- **Audio Adjustments**: **Enhance Dialogue**, **Loudness Target** (Night Listening −20 LUFS, Quiet Source Boost −16 LUFS, Cinema / Standard −24 LUFS), **Reduce Loud Sounds**, **Audio Delay** (−3 to +3 s), **Persist between sessions**, **Remember per audio device** (saves separate delays for HDMI TV, AVR, AirPlay, and AirPods/Bluetooth and switches automatically when the output route changes), **Amplification** (PCM, 0 to 10 dB; not with Aether), **Audio Output**. Volume itself: Siri Remote ± or hold the TV button.
+- **Audio Adjustments**: **Enhance Dialogue** (your profile keeps the level you pick), **Loudness Target** (Night Listening −20 LUFS, Quiet Source Boost −16 LUFS, Cinema / Standard −24 LUFS), **Reduce Loud Sounds**, **Audio Delay** (−3 to +3 s), **Persist between sessions**, **Remember per audio device** (saves separate delays for HDMI TV, AVR, AirPlay, and AirPods/Bluetooth and switches automatically when the output route changes), **Amplification** (PCM, 0 to 10 dB; not with Aether), **Audio Output**. Volume itself: Siri Remote ± or hold the TV button.
 - **Secondary Audio** (Audio from Another Source…): plays the audio track of another stream of the same title, automatically synced with the video you're watching. Use it for a dub or a commentary that only another release has. **Re-sync Secondary Audio Here**, **Change Secondary Audio Source…**, **Remove Secondary Audio**.
 
 ### Speed

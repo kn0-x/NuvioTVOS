@@ -71,8 +71,9 @@ final class DownloadManager: ObservableObject {
     private var recordingSessions: [String: URLSession] = [:]
     /// Asking the NAS whether it has all of a file, which a wake has to wait for.
     private var checks: [String: Task<Void, Never>] = [:]
-    /// How often the NAS had the name already.
+    /// How often the NAS had the name already, and which names it refused during this send.
     private var refusedNames: [String: Int] = [:]
+    private var refusedNASURLs: [String: Set<URL>] = [:]
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
     /// Downloads whose file is being asked for (`begin`), and ones tvOS still has to stop.
     private var beginning: Set<String> = []
@@ -301,7 +302,24 @@ final class DownloadManager: ObservableObject {
         save()
         started.insert(id)
         refusedNames[id] = nil
+        refusedNASURLs[id] = nil
         upload(id)
+    }
+
+    nonisolated static func nextAvailableNASURL(
+        address: URL,
+        name: String,
+        avoiding refused: Set<URL>,
+        maxNumber: Int = 50,
+        find: (URL) async -> NASFolder.Found
+    ) async -> URL? {
+        for number in 1...maxNumber {
+            let candidate = address.appendingPathComponent(NASFolder.numbered(name, number))
+            if refused.contains(candidate) { continue }
+            if case .file = await find(candidate) { continue }
+            return candidate
+        }
+        return nil
     }
 
     /// Under a name the NAS doesn't have yet: nothing there is ever overwritten.
@@ -314,11 +332,17 @@ final class DownloadManager: ObservableObject {
             filename: item.filename, title: item.meta.name, year: item.meta.year, season: item.episode?.season,
             episode: item.episode?.episode, kind: (file as NSString).pathExtension
         )
+        let refused = refusedNASURLs[id, default: []]
         checks[id] = Task {
-            var target = address.appendingPathComponent(name)
-            for number in 2...50 {
-                guard case .file = await folder.find(target) else { break }
-                target = address.appendingPathComponent(NASFolder.numbered(name, number))
+            guard let target = await Self.nextAvailableNASURL(
+                address: address,
+                name: name,
+                avoiding: refused,
+                find: { await folder.find($0) }
+            ) else {
+                checks[id] = nil
+                sendingEnded(id, problem: NASFolder.refusal(status: 412))
+                return
             }
             checks[id] = nil
             guard let index = items.firstIndex(where: { $0.id == id }), items[index].state == .sending else { return }
@@ -399,6 +423,7 @@ final class DownloadManager: ObservableObject {
         delivered.remove(identifier)
         // One can lead to another: a recording is put together, then sent to the NAS.
         for _ in 0..<4 { for check in checks.values { await check.value } }
+        await PhoneNotices.shared.settle()
     }
 
     fileprivate func eventsDelivered(_ identifier: String) {
@@ -658,25 +683,53 @@ final class DownloadManager: ObservableObject {
         items[index].sent = sent
     }
 
+    enum NASUploadResolution: Equatable {
+        case verifyWithHEAD
+        case retryWithNewName
+        case fail(String)
+    }
+
+    /// HTTP 412 means an unrelated file already exists at the target name; never verify
+    /// it by size or treat it as a successful upload, which would delete the local copy.
+    nonisolated static func nasUploadResolution(
+        status: Int?,
+        problem: String?,
+        refusedCount: Int,
+        maxRefusals: Int = 3
+    ) -> NASUploadResolution {
+        if status == 412 {
+            return refusedCount < maxRefusals
+                ? .retryWithNewName
+                : .fail(problem ?? NASFolder.refusal(status: 412)!)
+        }
+        if let problem { return .fail(problem) }
+        return .verifyWithHEAD
+    }
+
     /// The NAS has answered. Only its own word on the size counts: some take half a file for a whole one.
     fileprivate func answered(_ id: String, status: Int?, problem: String?) {
         guard let item = items.first(where: { $0.id == id }), item.state == .sending else { return }
         // Nothing was sent yet when Nuvio was ended.
         guard let address = item.nas else { return upload(id) }
-        let nameIsTaken = status == 412
-        if let problem, !nameIsTaken { return sendingEnded(id, problem: problem) }
-        checks[id] = Task {
-            let found = await nas?.find(address)
-            checks[id] = nil
-            if found == .file(size: item.received) {
-                sendingEnded(id, problem: nil)
-            } else if nameIsTaken, refusedNames[id, default: 0] < 3 {
-                refusedNames[id, default: 0] += 1
-                upload(id)
-            } else {
-                sendingEnded(id, problem: found == .noAnswer
-                    ? NASFolder.refusal(status: nil)
-                    : L10n.string("nas_error_incomplete", fallback: "The NAS doesn't have the whole file."))
+        switch Self.nasUploadResolution(status: status, problem: problem, refusedCount: refusedNames[id, default: 0]) {
+        case .fail(let message):
+            return sendingEnded(id, problem: message)
+        case .retryWithNewName:
+            refusedNames[id, default: 0] += 1
+            refusedNASURLs[id, default: []].insert(address)
+            return upload(id)
+        case .verifyWithHEAD:
+            checks[id] = Task {
+                let found = await nas?.find(address)
+                checks[id] = nil
+                guard items.first(where: { $0.id == id })?.state == .sending else { return }
+                if found == .file(size: item.received) {
+                    sendingEnded(id, problem: nil)
+                } else {
+                    sendingEnded(id, problem: found == .noAnswer
+                        ? NASFolder.refusal(status: nil)
+                        : L10n.string("nas_error_incomplete", fallback: "The NAS doesn't have the whole file."))
+                }
             }
         }
     }
@@ -698,6 +751,13 @@ final class DownloadManager: ObservableObject {
         show(problem == nil
             ? L10n.format("nas_sent", fallback: "Saved to %1$@: %2$@", nas?.title ?? "", items[index].meta.name)
             : L10n.format("nas_failed", fallback: "Not saved to %1$@: %2$@", nas?.title ?? "", items[index].meta.name))
+        tellPhones(items[index], problem == nil
+            ? L10n.format("phone_notice_on_nas", fallback: "Saved to %@.", nas?.title ?? "NAS")
+            : L10n.format("phone_notice_not_on_nas", fallback: "Couldn't be saved to %@. It is on the Apple TV.", nas?.title ?? "NAS"))
+    }
+
+    private func tellPhones(_ item: DownloadItem, _ what: String) {
+        PhoneNotices.shared.tell(.downloads, name: [item.meta.name, item.episode.map { "S\($0.season)E\($0.episode)" }].compactMap { $0 }.joined(separator: " "), what)
     }
 
     fileprivate func arrived(_ id: String, file: String, size: Int64) {
@@ -721,7 +781,14 @@ final class DownloadManager: ObservableObject {
         } else {
             show(L10n.format("downloads_finished", fallback: "Downloaded: %@", items[index].meta.name))
         }
-        if items[index].toNAS == true { send(id) }
+        // Of one that goes on to the NAS the phone hears when it is there.
+        if items[index].toNAS == true {
+            send(id)
+            if items.first(where: { $0.id == id })?.state != .done { return }
+        }
+        tellPhones(items[index], items[index].recording == nil
+            ? L10n.string("phone_notice_downloaded", fallback: "Downloaded to the Apple TV.")
+            : L10n.string("phone_notice_recorded", fallback: "Recorded."))
     }
 
     fileprivate func fail(_ id: String, _ problem: String, resumeData: Data?, task: Int? = nil) {
@@ -741,6 +808,9 @@ final class DownloadManager: ObservableObject {
         show(items[index].recording == nil
             ? L10n.format("downloads_failed", fallback: "Download failed: %@", items[index].meta.name)
             : L10n.format("recording_failed", fallback: "Not recorded: %@", items[index].meta.name))
+        tellPhones(items[index], items[index].recording == nil
+            ? L10n.string("phone_notice_not_downloaded", fallback: "The download failed.")
+            : L10n.string("phone_notice_not_recorded", fallback: "The recording failed."))
     }
 
     // MARK: Inside
@@ -830,7 +900,7 @@ final class DownloadManager: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
         switch problem {
         case .served: break
-        case .notCached, .debridBusy, .debridFailed:
+        case .notCached, .debridBusy, .debridFailed, .debridUnauthorized:
             guard items[index].torrent != nil, TorrentSettings.isEnabled() else { return false }
         case .playlist, .refused: return false
         }
@@ -881,6 +951,7 @@ final class DownloadManager: ObservableObject {
     func sleepsAgain() async {
         isWoken = false
         await stopWhatMayNotRun()?.value
+        await PhoneNotices.shared.settle()
     }
 
     private func mayRun(_ item: DownloadItem) -> Bool { item.mayRun(isInFront: isInFront, isWoken: isWoken) }
@@ -1049,6 +1120,8 @@ final class DownloadManager: ObservableObject {
         speeds[id] = nil
         factors[id] = nil
         windows[id] = nil
+        refusedNames[id] = nil
+        refusedNASURLs[id] = nil
         shareLimit()
     }
 

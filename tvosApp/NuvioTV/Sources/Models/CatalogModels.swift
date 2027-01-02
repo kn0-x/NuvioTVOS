@@ -2647,6 +2647,8 @@ struct AddonStreamGroup: Identifiable, Sendable {
 enum StreamsEmptyStateReason: Equatable {
     case noAddonsConfigured
     case noCompatibleAddons
+    /// No add-on that answered takes the title, and these (display names) could not be asked.
+    case addonsUnreachable([String])
     case noStreamsFound
 }
 
@@ -4272,8 +4274,12 @@ enum ContinueWatchingStore {
         diskWrites.sync {}
     }
 
-    /// True while the Top Shelf's feed lacks what the player's periodic saves recorded. Main thread only.
-    private static var owesTopShelfFeed = false
+    /// Since when the Top Shelf's feed lacks what the player's periodic saves recorded. Main thread only.
+    private static var owesTopShelfFeedSince: TimeInterval?
+    /// tvOS can end the app during a film, and nothing writes the feed then: a periodic save writes
+    /// one that has waited this long.
+    private static let topShelfFeedMaxDelay: TimeInterval = 300
+    static var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     private static func invalidateCache(ifStillAt generation: UInt64? = nil) {
         cacheLock.withLock {
@@ -5177,6 +5183,7 @@ enum ContinueWatchingStore {
             let persistStarted = TVHomeDebugTrace.now()
             // The Top Shelf is not on screen while the player saves its position: see `ProgressAnnouncements`.
             let holdsTopShelfFeed = ProgressAnnouncements.areHeld
+                && owesTopShelfFeedSince.map { uptime() - $0 < topShelfFeedMaxDelay } ?? true
             let storedItems = Array(items.prefix(maxItems))
             let key = storageKey
             let kept = storedItems
@@ -5195,8 +5202,10 @@ enum ContinueWatchingStore {
             }
 
             diskWrites.async {
+                // tvOS may have emptied Caches while the app was suspended.
+                let isFileGone = storageURL(for: key).map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
                 let shouldProceed = cacheLock.withLock { () -> Bool in
-                    guard writeGeneration == generation, cachedKey == key, storedRow != storedItems else { return false }
+                    guard writeGeneration == generation, cachedKey == key, isFileGone || storedRow != storedItems else { return false }
                     // The file is about to change, so a save made meanwhile must not skip its own write.
                     storedRow = nil
                     return true
@@ -5259,10 +5268,10 @@ enum ContinueWatchingStore {
             }
 
             if holdsTopShelfFeed {
-                owesTopShelfFeed = true
+                owesTopShelfFeedSince = owesTopShelfFeedSince ?? uptime()
             } else if !isUnchanged, Thread.isMainThread {
                 // This save writes the feed itself.
-                owesTopShelfFeed = false
+                owesTopShelfFeedSince = nil
             }
 
             if !isUnchanged, !ProgressAnnouncements.holds(changedNotification) {
@@ -5285,8 +5294,8 @@ enum ContinueWatchingStore {
 
     /// Writes the feed the periodic saves left behind, unless a later save did.
     static func writeOwedTopShelfFeed() {
-        guard owesTopShelfFeed else { return }
-        owesTopShelfFeed = false
+        guard owesTopShelfFeedSince != nil else { return }
+        owesTopShelfFeedSince = nil
         writeTopShelfFeed()
     }
 
@@ -6614,9 +6623,9 @@ enum CollectionTileShape: String, CaseIterable, Identifiable, Hashable, Codable 
 
     var label: String {
         switch self {
-        case .poster: return "Poster"
-        case .landscape: return "Landscape"
-        case .square: return "Square"
+        case .poster: return L10n.string("tvos_settings_tile_shape_poster", fallback: "Poster")
+        case .landscape: return L10n.string("tvos_settings_tile_shape_landscape", fallback: "Landscape")
+        case .square: return L10n.string("tvos_settings_tile_shape_square", fallback: "Square")
         }
     }
 
@@ -14392,10 +14401,22 @@ enum ProfileSettings {
         SettingsKey.torboxAccessToken,
         SettingsKey.premiumizeAccessToken,
         SettingsKey.realDebridAccessToken,
+        SettingsKey.realDebridRefreshToken,
+        SettingsKey.realDebridClientID,
+        SettingsKey.realDebridClientSecret,
+        SettingsKey.realDebridTokenExpiresAt,
+        SettingsKey.debridAuthRejectedProviders,
         SettingsKey.seekrApiKey
     ]
 
     private static var profileLocalTraktKeys: Set<String> { profileLocalIntegrationKeys }
+
+    /// The first time, takes the server list stored under `key` for this Apple TV's own: until then
+    /// nothing says which part of it was synced here, and a settings sync may replace it next.
+    static func keepOwnServers(from key: String, under ownKey: String) {
+        guard current.data(forKey: ownKey) == nil else { return }
+        current.set(current.data(forKey: key) ?? Data("[]".utf8), forKey: ownKey)
+    }
 
     static func notifySettingsChanged() {
         if Thread.isMainThread {
@@ -14605,6 +14626,11 @@ enum ProfileSettings {
         return store.string(forKey: profileScopeKey) == "1"
     }
 
+    /// False for an id that no profile of this Apple TV has used.
+    static func isSecondaryProfile(_ profileId: String) -> Bool {
+        store(for: profileId).object(forKey: primaryProfileKey) as? Bool == false
+    }
+
     static func isPrimaryCredentialScope(_ profileScope: String) -> Bool {
         isPrimaryProfileStore(store(for: profileScope))
     }
@@ -14701,6 +14727,9 @@ enum ProfileSettings {
     static func seedNewProfile(_ profileId: String, copyingFrom source: UserDefaults? = nil) {
         let destination = store(for: profileId)
         let sourceStore = source ?? current
+        // First: clearing a login below finds the Keychain items through these two.
+        destination.set(profileId, forKey: profileScopeKey)
+        destination.set(false, forKey: primaryProfileKey)
         copySettings(from: sourceStore, to: destination, includeProfileLocalIntegrationSettings: false)
         if destination.object(forKey: SettingsKey.trailerSound) == nil,
            sourceStore.bool(forKey: previousTrailerSoundMigrationKey)
@@ -14723,7 +14752,6 @@ enum ProfileSettings {
         destination.set(false, forKey: SettingsKey.aiSubtitlesEnabled)
         destination.removeObject(forKey: SettingsKey.aiSubtitlesGeminiAPIKey)
         destination.set(true, forKey: seededFlag)
-        destination.set(false, forKey: primaryProfileKey)
         destination.set(true, forKey: traktIsolationMigrationKey)
         destination.set(true, forKey: simklIsolationMigrationKey)
         destination.set(true, forKey: mdbListIsolationMigrationKey)
@@ -14761,7 +14789,11 @@ enum ProfileSettings {
         in store: UserDefaults,
         isPrimary: Bool
     ) {
-        guard !store.bool(forKey: traktIsolationMigrationKey) else { return }
+        guard !store.bool(forKey: traktIsolationMigrationKey) else {
+            // Profile `1` could take the primary's login after this migration had run.
+            if !isPrimary, TraktAuthStore.holdsPrimaryLogin(in: store) { TraktAuthStore.clearAuth(store: store) }
+            return
+        }
         if !isPrimary {
             clearTraktProfileState(in: store)
         }
