@@ -22,6 +22,10 @@ enum MatroskaClusterLocator {
 
     static let chunkBytes = 256 << 10
     static let maxProbes = 16
+    /// AE#1441: probes of one whole seek where the host asked for few requests (a held connection, one request
+    /// at a time). Each probe is a request there, and so is the read from the landing. Most searches end after 4 or 5.
+    /// Cut off at 3, one lands up to 700 s early on an uneven bit rate, and reading on from there took over 30 s.
+    static let maxProbesOnSparingOrigin = 8
     /// A Cluster header (ID, 8-byte size, CRC-32, Timestamp, next element ID) fits in this.
     static let headerBytes = 48
 
@@ -30,7 +34,8 @@ enum MatroskaClusterLocator {
     /// interpolation closes in from one side only on a file with an uneven bit rate. `read` answers the bytes
     /// at an offset, fewer at the end of the file, or nil to stop.
     static func locate(
-        target: Int64, window: Int64, start: Cluster, size: Int64, endTicks: Int64,
+        target: Int64, window: Int64, start: Cluster, size: Int64, endTicks: Int64, maxProbes: Int = maxProbes,
+        note: (Cluster) -> Void = { _ in },
         read: (_ offset: Int64, _ count: Int) -> [UInt8]?
     ) -> Result {
         var low = start
@@ -46,6 +51,7 @@ enum MatroskaClusterLocator {
                 : Double(target - window / 2 - low.ticks) / Double(highTicks - low.ticks)
             let guess = min(highPosition - 1, low.position + max(1, Int64(Double(span) * min(max(fraction, 0), 1))))
             let found = firstCluster(from: guess, to: highPosition, notBefore: low.ticks, bytesRead: &bytesRead, read: read)
+            if case .cluster(let cluster) = found { note(cluster) }
             switch found {
             case .cluster(let cluster) where cluster.ticks <= target:
                 low = cluster

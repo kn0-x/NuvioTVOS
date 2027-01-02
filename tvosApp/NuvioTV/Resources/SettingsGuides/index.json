@@ -1,5 +1,5 @@
 {
-  "version": 22,
+  "version": 24,
   "guides": [
     {
       "id": "aiostreams",
@@ -414,6 +414,7 @@
         "rpdb",
         "branding",
         "liquid glass",
+        "card depth",
         "barva",
         "barvy",
         "ikona",
@@ -477,6 +478,14 @@
         "ambient",
         "live tv",
         "home screen rows",
+        "quality badges",
+        "4k",
+        "blu-ray",
+        "bluray",
+        "remux",
+        "digital",
+        "hdr",
+        "hero badges",
         "řádky",
         "radky",
         "domovská",
@@ -588,6 +597,8 @@
         "infuse",
         "vlc",
         "external player",
+        "movies only",
+        "series only",
         "frame rate",
         "snímk",
         "buffer",
@@ -630,7 +641,7 @@
     },
     {
       "id": "openings",
-      "title": "Openings and Endings by Sound",
+      "title": "Themeprint: Openings, Endings and Credits",
       "file": "openings.md",
       "keywords": [
         "animethemes",
@@ -667,7 +678,38 @@
         "ukázk",
         "ukazk",
         "whole file",
-        "second connection"
+        "second connection",
+        "skip source",
+        "show skip source",
+        "themeprint",
+        "credits by picture",
+        "movie credits",
+        "closing credits",
+        "end credits",
+        "skip credits",
+        "post-credits",
+        "post credits",
+        "scene after the credits",
+        "credits don't fit",
+        "wrong credits",
+        "titulky filmu",
+        "závěrečné titulky",
+        "zaverecne titulky",
+        "potitulk",
+        "scéna po titulc",
+        "25 minutes",
+        "share anonymously",
+        "anonymous",
+        "anonymn",
+        "don't share",
+        "mark by hand",
+        "mark opening",
+        "mark ending",
+        "mark credits",
+        "manually",
+        "označit ručně",
+        "rucne",
+        "ručně"
       ]
     },
     {
@@ -784,6 +826,8 @@
         "doporuc",
         "best overall",
         "last played",
+        "promote",
+        "source order",
         "play with",
         "přehrát v",
         "prehrat v",
@@ -1092,7 +1136,9 @@
         "nova verze",
         "changelog",
         "release notes",
-        "what's new"
+        "what's new",
+        "skip source",
+        "show skip source"
       ]
     },
     {

@@ -689,6 +689,9 @@ final class CinemetaCatalogRepository: CatalogRepository {
     static private(set) var homeAddonFetchDiagnostic = "not started"
     private(set) var homeCatalogLoadWasPartial = false
     private(set) var homeCatalogFailureSignature: String?
+    /// An add-on row used up its time during `homeCatalogsProgressively`, whose stream only
+    /// says what came.
+    var onHomeCatalogTimeout: ((Error) -> Void)?
 
     /// Identifies the profile-scoped sources available to Search. Both search
     /// layouts use this to discard cached results after a catalog toggle or sync.
@@ -1848,6 +1851,7 @@ final class CinemetaCatalogRepository: CatalogRepository {
                 posterShape: catalog.posterShape ?? items.first(where: { $0.posterShape != nil })?.posterShape
             )
         } catch {
+            if (error as? URLError)?.code == .timedOut { onHomeCatalogTimeout?(error) }
             return nil
         }
     }
@@ -2669,7 +2673,9 @@ final class CinemetaCatalogRepository: CatalogRepository {
     func streamsProgressively(
         id: String,
         type: String,
-        finishAfterStreamResults: Bool
+        finishAfterStreamResults: Bool,
+        forceRefresh: Bool = false,
+        ignoresStoredAnswers: Bool = false
     ) -> AsyncStream<[NuvioStream]> {
         // Bridge shared discovery into a progressive flat list for callers that
         // still observe AsyncStream. Observation cancel must NOT cancel the
@@ -2688,7 +2694,8 @@ final class CinemetaCatalogRepository: CatalogRepository {
                     videoId: id,
                     season: se.season,
                     episode: se.episode,
-                    forceRefresh: false
+                    forceRefresh: forceRefresh,
+                    ignoresStoredAnswers: ignoresStoredAnswers
                 )
 
                 var lastCount = -1

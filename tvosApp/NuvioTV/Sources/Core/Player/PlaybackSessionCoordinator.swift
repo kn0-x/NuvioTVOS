@@ -715,7 +715,9 @@ final class PlaybackSessionCoordinator: ObservableObject {
     func refreshHandoffState() {
         guard isHandoffInProgress else { return }
         let engine = activeEngine
-        guard !engine.isPlayerLoading, engine.durationMs > 0 else { return }
+        // MPV gives no length for a file that does not tell its own.
+        guard !engine.isPlayerLoading,
+              engine.durationMs > 0 || (activeBackend == .mpv && engine.hasCoherentTimeSample) else { return }
         let position = Double(engine.positionMs) / 1_000
         if let target = handoffTargetSeconds, target > 1,
            abs(position - target) > 12 {
@@ -901,6 +903,19 @@ final class PlaybackSessionCoordinator: ObservableObject {
             return
         }
 
+        if PluginLoopbackServer.isResolveURL(request.videoURL) {
+            Task { @MainActor [weak self] in
+                var request = request
+                request.videoURL = await PluginLoopbackServer.shared.playableURL(for: request.videoURL)
+                self?.prepareLoad(request, on: backend, generation: generation)
+            }
+        } else {
+            prepareLoad(request, on: backend, generation: generation)
+        }
+    }
+
+    private func prepareLoad(_ request: PlaybackLoadRequest, on backend: PlayerBackendKind, generation: UInt64) {
+        guard !userStopped, loadGeneration == generation else { return }
         let isDiskCacheEnabled = (ProfileSettings.current.object(forKey: SettingsKey.hybridDiskCacheEnabled) as? Bool) ?? false
 
         if Self.shouldUseHybridDiskCache(isEnabled: isDiskCacheEnabled, request: request) {

@@ -8,9 +8,11 @@ struct PremiumizeResolver: DebridProvider {
 
     private let endpoint = URL(string: "https://www.premiumize.me/api/transfer/directdl")!
     private let session: URLSession
+    let patience: DebridPatience
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .shared, patience: DebridPatience = .link) {
         self.session = session
+        self.patience = patience
     }
 
     func resolve(_ request: DebridRequest, apiKey: String) async -> DebridResult {
@@ -19,22 +21,27 @@ struct PremiumizeResolver: DebridProvider {
 
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
-        req.timeoutInterval = 15
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         let src = request.magnetURI.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) ?? request.magnetURI
         req.httpBody = "src=\(src)".data(using: .utf8)
 
         do {
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await patience.data(for: req, session: session)
             guard let http = response as? HTTPURLResponse else { return .error }
             guard 200..<300 ~= http.statusCode else {
-                return (http.statusCode == 401 || http.statusCode == 403) ? .error : .stale
+                return (http.statusCode == 401 || http.statusCode == 403) ? .unauthorized : .stale
             }
 
             let decoded = try JSONDecoder().decode(DirectDownload.self, from: data)
-            // Premiumize reports errors in-band with a 200 (e.g. not cached).
-            guard decoded.status?.lowercased() != "error" else { return .stale }
+            // Premiumize reports errors in-band with a 200 (e.g. not cached or invalid key).
+            if decoded.status?.lowercased() == "error" {
+                let message = decoded.message?.lowercased() ?? ""
+                if message.contains("not logged in") || message.contains("invalid api") || message.contains("customer_id") {
+                    return .unauthorized
+                }
+                return .stale
+            }
 
             guard let file = DebridFileSelection.select(
                 from: decoded.content ?? [], request: request,
@@ -56,6 +63,7 @@ struct PremiumizeResolver: DebridProvider {
 
 private struct DirectDownload: Decodable {
     let status: String?
+    let message: String?
     let content: [File]?
 
     struct File: Decodable {

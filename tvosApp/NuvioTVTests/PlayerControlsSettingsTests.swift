@@ -181,6 +181,113 @@ final class PlayerAudioProcessingTests: XCTestCase {
     }
 }
 
+final class EnhanceDialogueMemoryTests: XCTestCase {
+    private let key = "nuvio.tv.settings.playback.enhanceDialogueMode"
+    private let profileID = "enhance-dialogue-\(UUID().uuidString)"
+    private let otherProfileID = "enhance-dialogue-other-\(UUID().uuidString)"
+    private var previousSettingsID: String?
+    private var previousSettingsWerePrimary = false
+
+    override func setUp() {
+        super.setUp()
+        previousSettingsID = ProfileSettings.activeProfileID
+        previousSettingsWerePrimary = ProfileSettings.isPrimaryProfileStore(ProfileSettings.current)
+        ProfileSettings.setActiveProfile(profileID, isPrimary: false)
+    }
+
+    override func tearDown() {
+        if let previousSettingsID {
+            ProfileSettings.setActiveProfile(previousSettingsID, isPrimary: previousSettingsWerePrimary)
+        } else {
+            ProfileSettings.clearActiveProfile()
+        }
+        for id in [profileID, otherProfileID] {
+            UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(id)")
+        }
+        super.tearDown()
+    }
+
+    /// Without a load the model has no engine, so no audio processing; MPV always has it.
+    @MainActor
+    private func makeModel(onMPV: Bool = false) -> PlayerViewModel {
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        if onMPV {
+            coordinator.load(PlaybackLoadRequest(videoURL: URL(fileURLWithPath: "/tmp/enhance-dialogue.mkv")))
+        }
+        return model
+    }
+
+    @MainActor
+    func testPickedLevelStartsTheNextPlayerOfThatProfileOnly() {
+        let first = makeModel(onMPV: true)
+        first.setEnhanceDialogueMode(.boost)
+        first.shutdown()
+        XCTAssertEqual(ProfileSettingsSnapshot.capture(for: profileID)[key] as? String, "boost", "follows account sync")
+
+        let next = makeModel()
+        defer { next.shutdown() }
+        XCTAssertEqual(next.enhanceDialogueMode, .boost)
+        let controller = PlayerControlsTestEngine()
+        controller.supportsAudioProcessing = true
+        next.pollForTesting(using: controller)
+        XCTAssertEqual(controller.audioProcessingCalls.first?.dialogue, .boost)
+
+        ProfileSettings.setActiveProfile(otherProfileID, isPrimary: false)
+        let other = makeModel()
+        defer { other.shutdown() }
+        XCTAssertEqual(other.enhanceDialogueMode, .off)
+    }
+
+    /// A new controller that loaded at Off would rebuild every session once the level reached it.
+    @MainActor
+    func testFirstLoadAlreadyCarriesTheRememberedLevel() throws {
+        ProfileSettings.current.set("boost", forKey: key)
+        let controller = try XCTUnwrap(AetherPlaybackController())
+        defer { controller.destroyPlayer() }
+        XCTAssertEqual(controller.currentAudioShaping().dialogueGainDB, 6)
+    }
+
+    @MainActor
+    func testUnknownStoredLevelStartsAtOff() {
+        ProfileSettings.current.set("enhance", forKey: key)
+        let known = makeModel()
+        defer { known.shutdown() }
+        XCTAssertEqual(known.enhanceDialogueMode, .enhance)
+
+        ProfileSettings.current.set("louder", forKey: key)
+        let unknown = makeModel()
+        defer { unknown.shutdown() }
+        XCTAssertEqual(unknown.enhanceDialogueMode, .off)
+    }
+
+    @MainActor
+    func testRouteWithoutProcessingNeitherStoresNorAppliesALevel() {
+        let fresh = makeModel()
+        defer { fresh.shutdown() }
+        fresh.setEnhanceDialogueMode(.boost)
+        XCTAssertEqual(fresh.enhanceDialogueMode, .off)
+        XCTAssertNil(ProfileSettings.current.object(forKey: key))
+
+        ProfileSettings.current.set("enhance", forKey: key)
+        let model = makeModel()
+        defer { model.shutdown() }
+        let controller = PlayerControlsTestEngine()
+        model.pollForTesting(using: controller)
+        model.setEnhanceDialogueMode(.off)
+        XCTAssertTrue(controller.audioProcessingCalls.isEmpty)
+        XCTAssertEqual(ProfileSettings.current.string(forKey: key), "enhance")
+
+        controller.supportsAudioProcessing = true
+        model.pollForTesting(using: controller)
+        XCTAssertEqual(controller.audioProcessingCalls.first?.dialogue, .enhance)
+    }
+}
+
 final class ActionPlaybackSessionTests: XCTestCase {
     private let profileID = "action-playback-\(UUID().uuidString)"
     private var previousSettingsID: String?
@@ -5703,5 +5810,72 @@ final class PlayerParentalGuideTests: XCTestCase {
         model.reconcileContentWarningsForCurrentItem()
         XCTAssertTrue(model.contentWarnings.isEmpty)
         XCTAssertFalse(model.showContentWarnings)
+    }
+
+    func testPreResolvedNextStreamFreshnessPolicy() {
+        let now = Date()
+        let fresh = now.addingTimeInterval(-(PlayerViewModel.nextEpisodePreResolveLifetime - 10))
+        let oneHourOld = now.addingTimeInterval(-3600)
+        let exactExpiry = now.addingTimeInterval(-PlayerViewModel.nextEpisodePreResolveLifetime)
+        let future = now.addingTimeInterval(30)
+
+        XCTAssertTrue(PlayerViewModel.isPreResolvedNextStreamFresh(resolvedAt: fresh, now: now))
+        XCTAssertFalse(PlayerViewModel.isPreResolvedNextStreamFresh(resolvedAt: nil, now: now))
+        XCTAssertFalse(PlayerViewModel.isPreResolvedNextStreamFresh(resolvedAt: exactExpiry, now: now))
+        XCTAssertFalse(PlayerViewModel.isPreResolvedNextStreamFresh(resolvedAt: oneHourOld, now: now))
+        XCTAssertFalse(PlayerViewModel.isPreResolvedNextStreamFresh(resolvedAt: future, now: now))
+    }
+
+    @MainActor
+    func testRetryCurrentPlaybackWithStartupErrorReloadsFreshWhenFailoverAvailable() async throws {
+        let previousFallback = ProfileSettings.current.object(forKey: SettingsKey.sourceFallbackOnFailure)
+        ProfileSettings.current.set(false, forKey: SettingsKey.sourceFallbackOnFailure)
+        defer {
+            if let previousFallback {
+                ProfileSettings.current.set(previousFallback, forKey: SettingsKey.sourceFallbackOnFailure)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.sourceFallbackOnFailure)
+            }
+        }
+
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "AetherEngine" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer { model.shutdown() }
+
+        let meta = NuvioMeta(id: "tt-retry-fresh", name: "Test Movie", type: "movie")
+        var reloadExcludedCalls: [[String]] = []
+        let freshURL = try XCTUnwrap(URL(string: "https://example.test/fresh.mkv"))
+        model.reloadCurrentStream = { _, excluded in
+            reloadExcludedCalls.append(excluded)
+            return PreparedNextStream(
+                url: freshURL,
+                httpHeaders: [:],
+                subtitleLine: "",
+                subtitles: []
+            )
+        }
+        model.load(url: try XCTUnwrap(URL(string: "https://example.test/dead-404.mkv")), meta: meta, subtitle: "", resumeFrom: nil)
+        // Trigger a coordinator terminal error (forced Aether suppresses MPV fallback and latches lastLoadError).
+        aether.onTerminalError?("HTTP 404")
+
+        let deadline = Date().addingTimeInterval(5)
+        while model.playbackStartupError == nil, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(model.playbackStartupError, "HTTP 404")
+
+        model.retryCurrentPlayback()
+        let reloadDeadline = Date().addingTimeInterval(5)
+        while reloadExcludedCalls.isEmpty, Date() < reloadDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(reloadExcludedCalls.count, 1)
+        XCTAssertEqual(reloadExcludedCalls.first, [])
     }
 }

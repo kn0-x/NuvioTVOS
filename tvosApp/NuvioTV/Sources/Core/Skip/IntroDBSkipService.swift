@@ -25,7 +25,7 @@ enum IntroDBConfig {
     }
 }
 
-struct SkipInterval: Identifiable, Equatable {
+struct SkipInterval: Identifiable, Equatable, Codable {
     /// Credits with a scene after them (Plex marks these): skippable, but not
     /// the ending.
     static let creditsBeforeSceneType = "credits-before-scene"
@@ -80,6 +80,13 @@ struct SkipInterval: Identifiable, Equatable {
     /// A look at the next episode.
     var isPreview: Bool { type == Self.previewType }
 
+    /// "opening", "ending", "recap", "preview" or "credits", whatever its source calls it.
+    var kindName: String {
+        if isIntro { return "opening" }
+        if isMovieCredits { return "credits" }
+        return isRecap ? "recap" : isPreview ? "preview" : "ending"
+    }
+
     /// Whether nothing but a last moment comes after it.
     func reachesEnd(of duration: Double) -> Bool {
         duration > 0 && duration - endTime <= Self.lastMoment
@@ -113,6 +120,34 @@ struct SkipInterval: Identifiable, Equatable {
 
     var label: String {
         label(targetsPostCredits: false)
+    }
+
+    /// Short human-readable source name for the optional Show Skip Source diagnostic toggle.
+    var sourceLabel: String? {
+        switch provider {
+        case OpeningSound.provider, OpeningSound.keptProvider, OpeningSound.unsureProvider:
+            return "Sound"
+        case OpeningSound.sharedProvider, OpeningSound.anonymousProvider:
+            return "Shared"
+        case FilmCredits.provider:
+            return "Picture"
+        case SkipMarking.provider:
+            return "You"
+        case SkipMarking.sharedProvider, SkipMarking.anonymousProvider:
+            return "By Hand"
+        case "chapters":
+            return "Chapters"
+        case PlexSkipMarkers.provider:
+            return "Plex"
+        case "introdb":
+            return "IntroDB"
+        case "introdb-season":
+            return "IntroDB (Est.)"
+        case "animeskip":
+            return "AnimeSkip"
+        default:
+            return nil
+        }
     }
 
     /// What to go on with after the credits: a scene, or the preview of the next episode.
@@ -203,21 +238,82 @@ private struct FlexibleSeconds: Decodable {
 }
 
 final class IntroDBSkipService: @unchecked Sendable {
-    static let shared = IntroDBSkipService()
+    static let shared = IntroDBSkipService(storageURL: defaultStorageURL)
+
+    private static let maxStoredSeasons = 64
+    private static let maxSamplesPerSeason = 12
+    private static var defaultStorageURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("IntroDBSeasonSamples.json")
+    }
+
+    private struct StoredSeason: Codable {
+        var updatedAt: TimeInterval
+        var samples: [Int: SeasonSample]
+    }
 
     private let session: URLSession
+    private let storageURL: URL?
+    private let persistenceQueue = DispatchQueue(label: "com.nuvio.introdb.persistence", qos: .utility)
     private let stateLock = NSLock()
     /// One per episode, kept once answered. A failed one is removed, to be asked again.
     private var lookups: [String: Task<[SkipInterval]?, Never>] = [:]
-    struct SeasonSample {
+    struct SeasonSample: Codable {
         let episode: Int
         let intervals: [SkipInterval]
         let duration: Double
     }
     private var seasonSamples: [String: [Int: SeasonSample]] = [:]
+    private var seasonUpdatedAt: [String: TimeInterval] = [:]
 
-    init(session: URLSession = .shared) {
-        self.session = session
+    init(session: URLSession? = nil, storageURL: URL? = nil) {
+        self.session = session ?? .shared
+        self.storageURL = storageURL
+        if let storageURL,
+           let data = try? Data(contentsOf: storageURL),
+           let stored = try? JSONDecoder().decode([String: StoredSeason].self, from: data) {
+            for (key, value) in stored {
+                seasonSamples[key] = value.samples
+                seasonUpdatedAt[key] = value.updatedAt
+            }
+        }
+    }
+
+    func waitForPersistence() {
+        persistenceQueue.sync {}
+    }
+
+    private func persistLockedSnapshot() {
+        guard let storageURL else { return }
+        if seasonSamples.count > Self.maxStoredSeasons {
+            let overflow = seasonSamples.keys
+                .sorted { (seasonUpdatedAt[$0] ?? 0) < (seasonUpdatedAt[$1] ?? 0) }
+                .prefix(seasonSamples.count - Self.maxStoredSeasons)
+            for key in overflow {
+                seasonSamples.removeValue(forKey: key)
+                seasonUpdatedAt.removeValue(forKey: key)
+            }
+        }
+        var payload: [String: StoredSeason] = [:]
+        payload.reserveCapacity(seasonSamples.count)
+        for (key, samples) in seasonSamples {
+            let capped: [Int: SeasonSample]
+            if samples.count > Self.maxSamplesPerSeason {
+                let kept = samples.keys.sorted(by: >).prefix(Self.maxSamplesPerSeason)
+                capped = Dictionary(uniqueKeysWithValues: kept.compactMap { ep in samples[ep].map { (ep, $0) } })
+                seasonSamples[key] = capped
+            } else {
+                capped = samples
+            }
+            payload[key] = StoredSeason(
+                updatedAt: seasonUpdatedAt[key] ?? Date().timeIntervalSince1970,
+                samples: capped
+            )
+        }
+        persistenceQueue.async {
+            guard let data = try? JSONEncoder().encode(payload) else { return }
+            try? data.write(to: storageURL, options: .atomic)
+        }
     }
 
     func intervals(
@@ -250,37 +346,45 @@ final class IntroDBSkipService: @unchecked Sendable {
         components.queryItems = queryItems
         guard let url = components.url else { return [] }
 
-        guard let intervals = await lookup(url, key: cacheKey, isMovie: isMovie).value, !Task.isCancelled else {
+        guard let intervals = await lookup(url, key: cacheKey, isMovie: isMovie), !Task.isCancelled else {
             // A failed request is transient; do not turn it into an
             // authoritative empty result. A same-season template is a safe
             // fallback only when the target duration is known.
             return inferredSeasonIntervals(imdbId: imdbId, season: season, episode: episode, duration: duration)
         }
-        if let season, let episode, let duration, duration > 0 { seedSeasonTemplate(imdbId: imdbId, season: season, episode: episode, intervals: intervals, duration: duration) }
+        if let season, let episode, let duration, duration > 0 {
+            seedSeasonTemplate(imdbId: imdbId, season: season, episode: episode, intervals: intervals, duration: duration)
+        }
+        if !isMovie, let season, season >= 0, let episode, episode >= 2, let duration, duration > 0,
+           !intervals.contains(where: { $0.isIntro }) {
+            await backfillPriorEpisodesIfNeeded(imdbId: imdbId, season: season, episode: episode)
+        }
         return mergedWithSeasonInference(intervals, imdbId: imdbId, season: season, episode: episode, duration: duration)
     }
 
     /// The player asks twice per episode and cancels its first caller, so the
-    /// request is shared and belongs to neither.
-    private func lookup(_ url: URL, key: String, isMovie: Bool) -> Task<[SkipInterval]?, Never> {
-        stateLock.withLock {
-            if let lookup = lookups[key] { return lookup }
+    /// request is shared and belongs to neither. If it fails, the caller that
+    /// joined it asks for itself: no other lookup of the episode follows.
+    private func lookup(_ url: URL, key: String, isMovie: Bool) async -> [SkipInterval]? {
+        let (lookup, isOwn) = stateLock.withLock {
+            if let lookup = lookups[key] { return (lookup, false) }
             let lookup = Task {
                 let intervals = await fetchIntervals(from: url, isMovie: isMovie)
                 if intervals == nil { stateLock.withLock { lookups[key] = nil } }
                 return intervals
             }
             lookups[key] = lookup
-            return lookup
+            return (lookup, true)
         }
+        if let intervals = await lookup.value { return intervals }
+        guard !isOwn, !Task.isCancelled else { return nil }
+        return await self.lookup(url, key: key, isMovie: isMovie)
     }
 
     /// Nil when the request failed.
     private func fetchIntervals(from url: URL, isMovie: Bool) async -> [SkipInterval]? {
         do {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 8
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(from: url)
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
                 return nil
@@ -342,14 +446,67 @@ final class IntroDBSkipService: @unchecked Sendable {
     /// the player has learned the media duration.
     func seedSeasonTemplate(imdbId: String?, season: Int?, episode: Int? = nil, intervals: [SkipInterval], duration: Double) {
         guard let imdbId = normalizedImdbId(imdbId), let season, let episode, season >= 0,
-              duration > 0, !intervals.contains(where: { $0.provider == "introdb-season" }) else { return }
+              duration > 0, !intervals.isEmpty, !intervals.contains(where: { $0.provider == "introdb-season" }) else { return }
+        let key = "\(imdbId):\(season)"
         stateLock.lock()
-        seasonSamples["\(imdbId):\(season)", default: [:]][episode] = SeasonSample(
+        seasonSamples[key, default: [:]][episode] = SeasonSample(
             episode: episode,
             intervals: intervals,
             duration: duration
         )
+        seasonUpdatedAt[key] = Date().timeIntervalSince1970
+        persistLockedSnapshot()
         stateLock.unlock()
+    }
+
+    private func seedBackfillSample(imdbId: String, season: Int, episode: Int, intervals: [SkipInterval]) {
+        let startRelative = intervals.filter { !$0.isEnding && $0.provider != "introdb-season" }
+        guard !startRelative.isEmpty else { return }
+        let key = "\(imdbId):\(season)"
+        stateLock.lock()
+        if let existing = seasonSamples[key]?[episode], existing.duration > 0 {
+            stateLock.unlock()
+            return
+        }
+        seasonSamples[key, default: [:]][episode] = SeasonSample(
+            episode: episode,
+            intervals: startRelative,
+            duration: 0
+        )
+        seasonUpdatedAt[key] = Date().timeIntervalSince1970
+        persistLockedSnapshot()
+        stateLock.unlock()
+    }
+
+    private func backfillPriorEpisodesIfNeeded(imdbId: String, season: Int, episode: Int) async {
+        let snapshot = seasonSampleSnapshot(imdbId: imdbId, season: season) ?? [:]
+        let introSampleCount = snapshot.values.filter { $0.intervals.contains(where: \.isIntro) }.count
+        guard introSampleCount < 2 else { return }
+        let candidates = [episode - 1, episode - 2].filter { $0 >= 1 && snapshot[$0] == nil }
+        guard !candidates.isEmpty else { return }
+        let results = await withTaskGroup(of: (Int, [SkipInterval]?).self) { group in
+            for prev in candidates {
+                guard var components = URLComponents(string: normalizedBase + "/segments") else { continue }
+                components.queryItems = [
+                    URLQueryItem(name: "imdb_id", value: imdbId),
+                    URLQueryItem(name: "season", value: "\(season)"),
+                    URLQueryItem(name: "episode", value: "\(prev)")
+                ]
+                guard let prevURL = components.url else { continue }
+                let cacheKey = "\(imdbId):\(season):\(prev)"
+                group.addTask {
+                    (prev, await self.lookup(prevURL, key: cacheKey, isMovie: false))
+                }
+            }
+            var collected: [(Int, [SkipInterval])] = []
+            for await (prev, intervals) in group {
+                if let intervals { collected.append((prev, intervals)) }
+            }
+            return collected
+        }
+        for (prev, prevIntervals) in results {
+            seedBackfillSample(imdbId: imdbId, season: season, episode: prev, intervals: prevIntervals)
+        }
     }
 
     private func seasonSampleSnapshot(imdbId: String, season: Int) -> [Int: SeasonSample]? {
@@ -374,12 +531,16 @@ final class IntroDBSkipService: @unchecked Sendable {
         let types = Set(samples.flatMap { $0.intervals.map { $0.type.lowercased() } })
             .filter { $0 != "post-credits" }
         return types.compactMap { type -> SkipInterval? in
-            let values = samples.compactMap { sample -> (sample: SeasonSample, interval: SkipInterval)? in
+            var values = samples.compactMap { sample -> (sample: SeasonSample, interval: SkipInterval)? in
                 guard let interval = sample.intervals.first(where: { $0.type.lowercased() == type }) else { return nil }
                 return (sample, interval)
             }
             guard values.count >= 2 else { return nil }
             let ending = values[0].interval.isEnding
+            if ending {
+                values = values.filter { $0.sample.duration > 0 }
+                guard values.count >= 2 else { return nil }
+            }
             func anchor(_ value: (sample: SeasonSample, interval: SkipInterval)) -> (Double, Double) {
                 if ending {
                     return (value.sample.duration - value.interval.startTime, value.sample.duration - value.interval.endTime)
@@ -414,6 +575,7 @@ final class IntroDBSkipService: @unchecked Sendable {
                 guard inferredStart >= 0, inferredEnd > inferredStart, inferredEnd <= targetDuration else { return nil }
                 return SkipInterval(startTime: inferredStart, endTime: inferredEnd, type: cluster[0].interval.type, provider: "introdb-season")
             }
+            guard start >= 0, endValue > start, endValue <= targetDuration else { return nil }
             return SkipInterval(startTime: start, endTime: endValue, type: cluster[0].interval.type, provider: "introdb-season")
         }.sorted { $0.startTime < $1.startTime }
     }
@@ -559,6 +721,7 @@ final class AnimeSkipService: @unchecked Sendable {
 
     /// The player asks twice per episode and cancels its first caller, so a
     /// request is shared and belongs to neither. A cancelled caller starts none.
+    /// If the request fails, the caller that joined it asks for itself.
     private func answer<Answer>(
         of key: String,
         in lookups: ReferenceWritableKeyPath<AnimeSkipService, [String: Task<Answer?, Never>]>,
@@ -566,8 +729,8 @@ final class AnimeSkipService: @unchecked Sendable {
         request: @escaping () async -> Answer?
     ) async -> Answer? {
         guard !Task.isCancelled else { return nil }
-        let lookup = stateLock.withLock {
-            if let lookup = self[keyPath: lookups][key] { return lookup }
+        let (lookup, isOwn) = stateLock.withLock {
+            if let lookup = self[keyPath: lookups][key] { return (lookup, false) }
             if self[keyPath: lookups].count >= limit { self[keyPath: lookups].removeAll() }
             let lookup = Task {
                 let answer = await request()
@@ -575,9 +738,11 @@ final class AnimeSkipService: @unchecked Sendable {
                 return answer
             }
             self[keyPath: lookups][key] = lookup
-            return lookup
+            return (lookup, true)
         }
-        return await lookup.value
+        if let answer = await lookup.value { return answer }
+        guard !isOwn else { return nil }
+        return await answer(of: key, in: lookups, limit: limit, request: request)
     }
 
     private static func isPlainID(_ id: String) -> Bool {

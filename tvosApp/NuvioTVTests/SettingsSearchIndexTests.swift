@@ -108,6 +108,23 @@ final class SettingsSearchIndexTests: XCTestCase {
                        "Settings shows another default than the one Details plays with; after fixing it, \(Self.regenerate)")
     }
 
+    /// The Sources list moved the last-played source to the top before the switch existed:
+    /// untouched, it is on in Settings and in the list, and it is kept with the profile.
+    func testMoveLastPlayedSourceToTopIsOnUntilTurnedOff() throws {
+        let entry = try XCTUnwrap(bundledIndex().entries.first { $0.valueKey == SettingsKey.promoteLastPlayedSource },
+                                  "the switch isn't in the list: \(Self.regenerate)")
+        XCTAssertEqual(entry.valueDefault, .bool(true))
+        let details = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("NuvioTV/Sources/UI/Details/DetailsScreen.swift"), encoding: .utf8)
+        XCTAssertTrue(details.contains("@AppStorage(SettingsKey.promoteLastPlayedSource) private var promoteLastPlayedSource = true"),
+                      "the Sources list reads another default than the one Settings shows")
+        XCTAssertTrue(details.contains("excludedRowFocusID: pinnedLastPlayedRowFocusID"),
+                      "the Sources list leaves out a row that no card shows: with the switch off, the last-played source is gone")
+        XCTAssertTrue(SettingsKey.all.contains(SettingsKey.promoteLastPlayedSource))
+    }
+
     func testTheRealListFindsASettingByItsEnglishName() throws {
         let results = SettingsSearchEngine.results(for: "ass ssa", in: try bundledIndex())
         XCTAssertEqual(results.first?.entry.titleText, "ASS/SSA Override")
@@ -133,6 +150,23 @@ final class SettingsSearchIndexTests: XCTestCase {
         let iptvResults = SettingsSearchEngine.results(for: "iptv", in: index).map(\.entry.titleText)
         XCTAssertTrue(iptvResults.contains("Show Live TV on Home"))
         XCTAssertTrue(iptvResults.contains("Show Live TV Row on Home"))
+    }
+
+    func testThemeprintAndItsSwitchesAreFound() throws {
+        let index = try bundledIndex()
+        func found(_ query: String) -> [String] { SettingsSearchEngine.results(for: query, in: index).map(\.entry.titleText) }
+        for query in ["themeprint", "theme print", "share openings", "share credits", "don't share", "github", "anonymous", "sdílení"] {
+            XCTAssertTrue(found(query).prefix(4).contains("Themeprint"), "\(query): \(found(query).prefix(5))")
+        }
+        for query in ["credits by picture", "post-credits", "movie credits", "závěrečné titulky"] {
+            XCTAssertTrue(found(query).prefix(4).contains("Credits and Scenes Between Them by Picture"), "\(query): \(found(query).prefix(5))")
+        }
+        XCTAssertTrue(found("25 minutes").prefix(3).contains("Look Right After the Start"), "\(found("25 minutes").prefix(5))")
+        for query in ["mark by hand", "mark opening", "ručně"] {
+            XCTAssertTrue(found(query).prefix(3).contains("Offer to Mark by Hand"), "\(query): \(found(query).prefix(5))")
+        }
+        XCTAssertTrue(found("shazam").prefix(3).contains("Openings and Endings by Sound"), "\(found("shazam").prefix(5))")
+        XCTAssertTrue(found("recognize openings").prefix(3).contains("Openings and Endings by Sound"), "\(found("recognize openings").prefix(5))")
     }
 
     func testTheRealListFindsSettingsByCommonSynonymsAndMissingGroupNames() throws {
@@ -283,6 +317,51 @@ final class SettingsSearchIndexTests: XCTestCase {
         XCTAssertTrue(navigator.returnsToResults)
         navigator.cancel()
         XCTAssertFalse(navigator.returnsToResults)
+    }
+
+    /// As tvOS's sidebar closes, the category list takes the focus just after the row got it. When the app
+    /// is slow, checks can find the row focused before that.
+    @MainActor
+    func testUnderTheSidebarTheRowTakesTheFocusBackFromTheList() async throws {
+        let requests = try await requestsOfARow(whoseChecksFind: [true, true, false, true])
+        XCTAssertEqual(requests, 2, "the list took the focus, and the row did not ask for it again")
+    }
+
+    @MainActor
+    func testUnderTheSidebarTheRowDoesNotWaitLongForTheList() async throws {
+        let requests = try await requestsOfARow(whoseChecksFind: [true, true, true])
+        XCTAssertEqual(requests, 1)
+    }
+
+    /// Counts how often a row asks for the focus when Settings is built again under tvOS's sidebar. A check
+    /// that finds it gone is the list's doing.
+    @MainActor
+    private func requestsOfARow(whoseChecksFind answers: [Bool], line: UInt = #line) async throws -> Int {
+        let list = try index([["titleText": "Hide Description", "groupText": "Stream List"]])
+        let navigator = SettingsSearchNavigator.shared
+        var checks = 0
+        var requests = 0
+        navigator.returnAfterRebuild(to: "settings_nuvio_rail")
+        navigator.listWillTakeFocus = true
+        navigator.go(to: list.entries[0], returnsToResults: false)
+        defer { navigator.cancel() }
+        let row = Color.clear
+            .settingsSearchAnchor(title: "Hide Description", takeFocus: { requests += 1 }, hasFocus: {
+                let hasFocus = checks >= answers.count || answers[checks]
+                checks += 1
+                if !hasFocus { navigator.listWillTakeFocus = false }
+                return hasFocus
+            })
+            .environment(\.settingsSearchGroup, "Stream List")
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        window.rootViewController = UIHostingController(rootView: row)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        for _ in 0..<500 where navigator.settingToReturnTo != nil {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(checks, answers.count, "the return ended too early or too late", line: line)
+        return requests
     }
 
     @MainActor

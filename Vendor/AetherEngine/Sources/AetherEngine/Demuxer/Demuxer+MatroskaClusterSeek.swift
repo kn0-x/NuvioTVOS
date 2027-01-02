@@ -61,9 +61,13 @@ extension Demuxer {
         let endTicks = Int64(min(endSeconds / scale, Self.maxPlausibleIndexTicks))
         var probes = 0
         var bytesRead: Int64 = 0
+        let sparing = openProfile.avioHeldConnection
+            || (avioProvider as? AVIOReader)?.originAllowsOneRequest == true
         func locate(_ ticks: Int64) -> MatroskaClusterLocator.Cluster {
             let result = MatroskaClusterLocator.locate(
-                target: ticks, window: window, start: start, size: size, endTicks: endTicks) { offset, count in
+                target: ticks, window: window, start: start, size: size, endTicks: endTicks,
+                maxProbes: sparing ? max(0, MatroskaClusterLocator.maxProbesOnSparingOrigin - probes)
+                    : MatroskaClusterLocator.maxProbes) { offset, count in
                     readForClusterSearchLocked(ctx, pb: pb, offset: offset, count: count)
             }
             probes += result.probes
@@ -87,7 +91,10 @@ extension Demuxer {
             let readUntil = began + matroskaKeyframeReadSeconds
             var through = target
             var previous: MatroskaClusterLocator.Cluster?
-            for (attempt, lead) in Self.matroskaKeyframeLeadSeconds.enumerated() {
+            // The few probes are for the whole seek, so there is one attempt, with the lead that nearly always holds a
+            // keyframe. Its landing may lie further back, and the read from there finds the last one.
+            let leads = sparing ? [Self.matroskaKeyframeLeadSeconds[1]] : Self.matroskaKeyframeLeadSeconds
+            for (attempt, lead) in leads.enumerated() {
                 var cluster = locate(max(start.ticks, target - Int64(lead / scale)))
                 // Out of time, a search answers whatever it had, down to the head of the file.
                 if let previous, avioProvider?.readDeadlineFired == true { cluster = previous }
@@ -102,11 +109,11 @@ extension Demuxer {
                 let outOfTime = DispatchTime.now() >= readUntil || avioProvider?.readDeadlineFired == true
                 var landing = keyframe ?? cluster
                 var verified = keyframe != nil
-                if keyframe == nil, !outOfTime, isVideo, attempt == Self.matroskaKeyframeLeadSeconds.count - 1 {
+                if keyframe == nil, !outOfTime, isVideo, !sparing, attempt == leads.count - 1 {
                     // A GOP longer than the last lead: the nearest keyframe known to be one, at worst the first.
                     landing = Self.indexedKeyframe(stream, atOrBefore: target) ?? start
                     verified = true
-                } else if keyframe == nil, outOfTime, isVideo, attempt == 0 {
+                } else if keyframe == nil, outOfTime, isVideo, attempt == 0, !sparing {
                     let further = locate(max(start.ticks, target - Int64(Self.matroskaKeyframeLeadSeconds[1] / scale)))
                     if avioProvider?.readDeadlineFired != true { landing = further }
                     clearLatchedReadStateLocked(ctx)
@@ -139,7 +146,7 @@ extension Demuxer {
         matroskaIndexedThrough = Self.indexedKeyframeExtent(ctx)?.last
     }
 
-    private func matroskaIndexCovers(
+    func matroskaIndexCovers(
         _ ctx: UnsafeMutablePointer<AVFormatContext>, target: Int64, scale: Double, reach: Int64
     ) -> Bool {
         guard let last = matroskaIndexedThrough ?? Self.indexedKeyframeExtent(ctx)?.last else { return false }
@@ -147,7 +154,7 @@ extension Demuxer {
     }
 
     /// The first keyframe the open indexed, on the video stream where there is one.
-    private static func firstMatroskaIndexEntry(
+    static func firstMatroskaIndexEntry(
         _ ctx: UnsafeMutablePointer<AVFormatContext>
     ) -> MatroskaClusterLocator.Cluster? {
         let video = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
@@ -166,7 +173,7 @@ extension Demuxer {
     /// `matroska_read_seek` scans on when its match is the last entry, so a non-keyframe one goes behind it.
     /// Only a keyframe entry is matched, so a plain cluster is one for the length of the seek and loses the flag
     /// after it: a later seek would take it for a place to decode from. Reading a real keyframe there sets it again.
-    private static func seekToMatroskaEntry(
+    static func seekToMatroskaEntry(
         _ ctx: UnsafeMutablePointer<AVFormatContext>, stream: UnsafeMutablePointer<AVStream>,
         _ entry: MatroskaClusterLocator.Cluster
     ) -> Bool {
@@ -188,7 +195,7 @@ extension Demuxer {
         return .init(position: entry.pointee.pos, ticks: entry.pointee.timestamp)
     }
 
-    private func readForClusterSearchLocked(
+    func readForClusterSearchLocked(
         _ ctx: UnsafeMutablePointer<AVFormatContext>, pb: UnsafeMutablePointer<AVIOContext>, offset: Int64, count: Int
     ) -> [UInt8]? {
         guard !isCloseRequested, probeControl?.isStopped != true, avioProvider?.readDeadlineFired != true else { return nil }
